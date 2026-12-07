@@ -170,8 +170,12 @@ declare module 'orca' {
     'svn.taskBranchCreate': { input: { type: string; name: string; message?: string }; output: TaskBranchCreated }
     /** Switches to a new task branch, only with no versioned local changes; else returns the blockers. */
     'svn.taskBranchSwitch': { input: { lane: string }; output: { blockers: SvnFile[]; block?: string; result?: ActionResult } }
-    /** Checks the branch out next to this working copy in a new terminal (Orca cannot add a folder workspace from a plugin). */
-    'svn.taskBranchCheckout': { input: { lane: string }; output: { terminalId: string; folder: string; command: string } }
+    /** Checks the branch out next to this working copy (Orca cannot add a folder workspace from a plugin):
+     *  in a new terminal locally; on a remote workspace the worker runs it on the VM and reports `ran`. */
+    'svn.taskBranchCheckout': {
+      input: { lane: string }
+      output: { terminalId?: string; folder: string; command: string; ran?: { host: string; revision: number | null } }
+    }
     /** Ignores files: `git` appends to the workspace .gitignore, `svn` adds to the folder's svn:ignore, `both` does both. */
     'svn.ignore': { input: { files: string[]; target: IgnoreTarget }; output: ActionResult }
     /** Reviews a branch lane (from svn.branches) against this project's trunk: unmerged commits and files. */

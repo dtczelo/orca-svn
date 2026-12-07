@@ -67,6 +67,16 @@ test('remote: task branch, switch guard, switch and plain branch creation', { sk
 
     const b = (await worker.request('svn.branchCreate', { name: 'spike' })) as { path: string; message: string }
     assert.equal(b.path, '/branches/app/spike')
+
+    // New workspace: no terminal in a remote workspace, the worker checks out on the VM itself.
+    const co = (await worker.request('svn.taskBranchCheckout', { lane: c.lane })) as { terminalId?: string; folder: string; ran?: { host: string; revision: number | null } }
+    assert.equal(co.terminalId, undefined)
+    assert.equal(co.folder, `${shPath(base)}/app-fix-kiosk-printer`)
+    assert.deepEqual(co.ran, { host: 'vm', revision: 3 })
+    assert.ok(existsSync(join(base, 'app-fix-kiosk-printer', 'a.txt')))
+    // A second checkout picks the next free folder.
+    const again = (await worker.request('svn.taskBranchCheckout', { lane: c.lane })) as { folder: string }
+    assert.equal(again.folder, `${shPath(base)}/app-fix-kiosk-printer-2`)
     await worker.deactivate()
   })
 )

@@ -332,6 +332,11 @@ export async function switchTo(host: Host, cwd: string, url: string): Promise<nu
   return parseRevision(await svn(host, ['switch', url, '.'], cwd, LONG_TIMEOUT_MS))
 }
 
+/** `svn checkout URL FOLDER` run from `cwd`; returns the checked-out revision. */
+export async function checkout(host: Host, cwd: string, url: string, folder: string): Promise<number | null> {
+  return parseRevision(await svn(host, ['checkout', '--', url, folder], cwd, LONG_TIMEOUT_MS))
+}
+
 /** Server-side `svn copy --parents FROM TO` with `message` as the log message; returns the new revision. */
 export async function copyUrl(host: Host, cwd: string, from: string, to: string, message: string): Promise<number | null> {
   return parseRevision(await svnWithText(host, message, (f) => ['copy', '--parents', '-F', f, '--encoding', 'utf-8', from, to], cwd, LONG_TIMEOUT_MS))

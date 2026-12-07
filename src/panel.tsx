@@ -85,7 +85,7 @@ const taskCreated = atom<TaskBranchCreated | null>(null)
 /** Versioned local changes that block "Switch here"; null when none were reported. */
 const taskBlockers = atom<SvnFile[] | null>(null)
 /** Set once "New workspace" started the checkout terminal. */
-const taskCheckout = atom<{ folder: string; command: string } | null>(null)
+const taskCheckout = atom<{ folder: string; command: string; ran?: { host: string; revision: number | null } } | null>(null)
 
 /** SSH settings form of a remote workspace (null = closed), its fields, the guess from Orca's own
  *  SSH setup, the last "Test connection" report and the form's error. */
@@ -548,7 +548,7 @@ const checkoutTask = () =>
     const c = read(taskCreated)
     if (!c) return
     const r = await plugin.request('svn.taskBranchCheckout', { lane: c.lane })
-    set(taskCheckout, { folder: r.folder, command: r.command })
+    set(taskCheckout, { folder: r.folder, command: r.command, ...(r.ran ? { ran: r.ran } : {}) })
   })
 
 /** "One task, one branch": create feature-/fix- branches from trunk, then switch here or check out beside. */
@@ -582,12 +582,18 @@ function TaskBranch() {
               {b === 'taskSwitch' ? 'Switching…' : 'Switch here'}
             </Button>
             <Button size="sm" variant="outline" icon="open-external" disabled={!!b || !!co} onPress={checkoutTask}>
-              {b === 'taskCheckout' ? 'Starting…' : 'New workspace'}
+              {b === 'taskCheckout' ? (read(state)?.host ? 'Checking out…' : 'Starting…') : 'New workspace'}
             </Button>
           </Grid>
           {errBox}
           {blockers?.length ? <MergeBlockers files={blockers} /> : null}
-          {co ? (
+          {co?.ran ? (
+            <Callout tone="success" title={`Checked out on ${co.ran.host}`}>
+              <Stack gap="xs">
+                <Text size="xs">{`${co.ran.revision != null ? `Revision ${co.ran.revision} is in` : 'Checked out into'} ${co.folder}. Add that folder to Orca as a project on the same host to work on it in its own workspace.`}</Text>
+              </Stack>
+            </Callout>
+          ) : co ? (
             <Callout tone="neutral" title="Checking out in a terminal">
               <Stack gap="xs">
                 <Text size="xs">{created.workspaceNote}</Text>

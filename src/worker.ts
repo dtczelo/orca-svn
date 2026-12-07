@@ -624,12 +624,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { blockers: [], result: { message: r.message, state: r.state } }
   })
   orca.panels.handle('svn.taskBranchCheckout', async ({ lane }) => {
-    const ws = await localTarget('Checking out branches')
+    const ws = await target()
     if (typeof lane !== 'string' || !lane.startsWith('b:')) throw invalid('Pick a task branch.')
     if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(ws))
     const url = laneUrl(lane)
     const folder = await svnInvalid(async () => project.checkoutFolder(ws.path, lane.slice(2), (f) => ws.host.exists(f), ws.host.path))
     const command = await svnInvalid(async () => project.checkoutCommand(url, folder))
+    const tag = tagOf(ws.host)
+    if (tag) {
+      // Orca refuses terminals in a remote workspace: the worker checks out on the VM itself.
+      const revision = await svnInvalid(() => svn.checkout(ws.host, ws.host.path.dirname(folder), url, folder))
+      return { folder, command, ran: { host: tag.label, revision } }
+    }
     const { terminalId } = await orca.host.call('terminal.create', { workspaceId: ws.workspaceId, title: `svn checkout ${lane.slice(2)}`, command })
     return { terminalId, folder, command }
   })
