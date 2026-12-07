@@ -3,7 +3,7 @@
 // remote command never changes, so the VM's login shell never re-parses our arguments, and every
 // value goes through `shq`. Authentication is the user's own ssh setup (keys, agent, ~/.ssh/config):
 // BatchMode means ssh never prompts, and nothing here stores a password or weakens host key checks.
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -96,17 +96,31 @@ export function sshEnv(env: NodeJS.ProcessEnv = process.env, platform = process.
   return out
 }
 
-/** The default transport: the system OpenSSH client, no local shell. */
+/** Starts a script runner on the VM: the system OpenSSH client, no local shell. */
+export type Spawner = (config: SshConfig) => { child: ChildProcess; bin: string }
+export const sshSpawn: Spawner = (config) => {
+  const bin = sshBinary()
+  return { child: spawn(bin, sshArgs(config), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv() }), bin }
+}
+
+/** Why the runner did not start. */
+export function spawnError(e: NodeJS.ErrnoException, bin: string): SvnError {
+  return e.code === 'ENOENT'
+    ? new SvnError(`The OpenSSH client was not found (${bin}). On Windows, add the "OpenSSH Client" optional feature.`, 'ssh-config')
+    : new SvnError(`Could not start ssh: ${e.message}`, 'ssh-config')
+}
+
+/** One ssh connection per script: for streamed output (commit), watch sessions, and as the
+ *  model the session transport (src/sshSession.ts) keeps to. */
 export const sshTransport: SshTransport = (config, script, timeoutMs, onOutput, signal) =>
   new Promise((done, fail) => {
-    const bin = sshBinary()
-    const child = spawn(bin, sshArgs(config), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv() })
+    const { child, bin } = sshSpawn(config)
     collect(child, script, timeoutMs, onOutput, done, fail, bin, signal)
   })
 
 /** Wires a spawned script runner (ssh, or `sh -s` in tests) to a RunResult. */
 export function collect(
-  child: ReturnType<typeof spawn>,
+  child: ChildProcess,
   script: string,
   timeoutMs: number,
   onOutput: ((text: string) => void) | undefined,
@@ -144,11 +158,7 @@ export function collect(
     signal?.removeEventListener('abort', abort)
     if (settled) return
     settled = true
-    fail(
-      e.code === 'ENOENT'
-        ? new SvnError(`The OpenSSH client was not found (${bin}). On Windows, add the "OpenSSH Client" optional feature.`, 'ssh-config')
-        : new SvnError(`Could not start ssh: ${e.message}`, 'ssh-config')
-    )
+    fail(spawnError(e, bin))
   })
   child.on('close', (code) => {
     clearTimeout(timer)
@@ -245,6 +255,34 @@ export function withFile(text: string, body: string): string {
     `trap 'rm -f "$f"' EXIT`,
     `printf '%s' ${shq(text)} > "$f" || exit 96`,
     body
+  ].join('\n')
+}
+
+/** Marks the start of a request's answer in a session's stdout. */
+export const FRAME = '@@orca-svn-frame'
+
+/** First lines of a session shell (`sh -s` that stays open): svn in English, and a private folder
+ *  for each request's output, removed when the session's stdin closes. */
+export function sessionPreamble(): string {
+  return [
+    'if [ -n "${LC_ALL:-}" ]; then LC_CTYPE=${LC_CTYPE:-$LC_ALL}; export LC_CTYPE; unset LC_ALL; fi',
+    'LC_MESSAGES=C; export LC_MESSAGES',
+    'd=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/orca-svn-s.XXXXXXXX") || exit 96',
+    `trap 'rm -rf "$d"' EXIT`,
+    ''
+  ].join('\n')
+}
+
+/** One request in a session: `wrapped` (from `script()`) runs in a subshell, so its `exit`,
+ *  `trap` and `exec </dev/null` stay there; its output goes to files, then one frame line
+ *  "FRAME <id> <exit code> <stdout bytes> <stderr bytes>" and both outputs follow on stdout. */
+export function sessionRequest(id: number, wrapped: string): string {
+  return [
+    '(',
+    wrapped,
+    ') >"$d/o" 2>"$d/e" </dev/null',
+    `c=$?; printf '%s %s %s %s %s\\n' '${FRAME}' ${Math.floor(id)} "$c" "$(wc -c <"$d/o" | tr -d ' ')" "$(wc -c <"$d/e" | tr -d ' ')"; cat "$d/o" "$d/e"`,
+    ''
   ].join('\n')
 }
 

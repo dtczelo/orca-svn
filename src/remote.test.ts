@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import type { JsonValue } from 'orca'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { hasSh, loopback, shPath } from './loopback'
+import { hasSh, loopbackSession, shPath } from './loopback'
 import { featureRepo, hasSvn, layoutRepo } from './testRepo'
 import * as main from './worker'
 
@@ -24,12 +24,15 @@ function remote(path: string) {
   })
 }
 
+/** Runs with the loopback behind a persistent session, as the worker uses ssh by default. */
 async function withLoopback(fn: () => Promise<void>): Promise<void> {
   const saved = { ...main.options }
-  main.options.sshTransport = loopback
+  const t = loopbackSession()
+  main.options.sshTransport = t
   try {
     await fn()
   } finally {
+    t.close()
     Object.assign(main.options, saved)
   }
 }

@@ -5,7 +5,8 @@ import * as svn from './svn'
 import { loadHistory, parseLayout, loadMore, type GraphInput, type LaneUrls } from './history'
 import type { FolderWatch, Host } from './host'
 import { localHost } from './localHost'
-import { isNetworkFs, normalizeConfig, readSshConfigHosts, sshTransport, type SshConfig, type SshTransport } from './ssh'
+import { isNetworkFs, normalizeConfig, readSshConfigHosts, sshSpawn, sshTransport, type SshConfig, type SshTransport } from './ssh'
+import { sessionTransport } from './sshSession'
 import { POLL_MS, probe, sshHost, type SshProbe } from './sshHost'
 import { suggestTarget, type RemoteRef } from './orcaCli'
 import * as project from './project'
@@ -32,7 +33,8 @@ export const options: {
   commitWaitMs: number
 } = {
   runner: svn.defaultRunner,
-  sshTransport,
+  // One persistent ssh session per target; commits (live output) and watches use their own.
+  sshTransport: sessionTransport(sshSpawn, sshTransport),
   suggestTarget: (ref) => suggestTarget(ref),
   sshAliases: readSshConfigHosts,
   watchDelayMs: 750,
@@ -54,6 +56,7 @@ function stopWatching(): void {
 export function deactivate(): void {
   active = false
   stopWatching()
+  ;(options.sshTransport as { close?: () => void }).close?.()
 }
 
 /** The focused workspace. `repoId` is set for a workspace of a paired Orca server (id
