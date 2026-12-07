@@ -113,9 +113,10 @@ export function probeReport(p: SshProbe, folder: string): HostProbeReport {
   return { ok: problems.length === 0, message: problems.length ? problems.join(' ') : 'Connection works.', lines }
 }
 
-/** Remote hosts: diff tabs come in P4 (OpenSpec add-remote-workspaces); Orca refuses terminals there. */
+/** Remote hosts: diff tabs open by workspace-relative path; svn log in a terminal is not available,
+ *  since Orca refuses terminals there. */
 const tagOf = (host: Host): HostTag | undefined =>
-  host.kind === 'ssh' ? { kind: 'ssh', label: (host as ReturnType<typeof sshHost>).label, diffs: false, log: false } : undefined
+  host.kind === 'ssh' ? { kind: 'ssh', label: (host as ReturnType<typeof sshHost>).label, diffs: true, log: false } : undefined
 const invalid = (message: string) => Object.assign(new Error(message), { code: 'invalid_params' })
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
@@ -415,8 +416,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const rel = p.relative(ws.path, file).replace(/\\/g, '/')
     const inside = !(rel.startsWith('..') || p.isAbsolute(rel))
     orca.log(`openDiff: wrote ${file} (${content.length} bytes); opening in workspace ${ws.workspaceId}`)
-    // Try the workspace-relative path first, then the absolute one.
-    const tries = inside ? [rel, file] : [file]
+    // Try the workspace-relative path first, then the absolute one (refused for remote workspaces).
+    const tries = ws.host.kind === 'local' ? (inside ? [rel, file] : [file]) : inside ? [rel] : []
     let last: unknown
     for (const path of tries) {
       try {
@@ -431,7 +432,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     throw invalid(`Orca could not open ${rel}: ${errText(last)}`)
   }
   orca.panels.handle('svn.diff', async ({ file }) => {
-    const ws = await localTarget('Opening diffs')
+    const ws = await target()
     return svnInvalid(async () => {
       const [{ text, truncated }, info] = await Promise.all([svn.diffWorking(ws.host, ws.path, file, 20_000_000), svn.info(ws.host, ws.path)])
       const header = `# ${file}: working copy vs BASE\n` + (truncated ? '# Cut off at 20 MB.\n' : '') + '\n'
@@ -504,7 +505,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.openDiff', async ({ lane, revision }) => {
-    const ws = await localTarget('Opening diffs')
+    const ws = await target()
     const rev = checkRev(revision)
     const url = laneUrl(lane)
     return svnInvalid(async () => {
@@ -698,7 +699,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.mergeDiff', async ({ lane }) => {
-    const ws = await localTarget('Opening diffs')
+    const ws = await target()
     return svnInvalid(async () => {
       const p = await mergePair(ws, lane)
       const out = await svn.svn(ws.host, ['diff', `--old=${p.target}`, `--new=${p.source}`], ws.path, svn.LONG_TIMEOUT_MS)

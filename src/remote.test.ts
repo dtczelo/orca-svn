@@ -1,6 +1,6 @@
 // Branch, switch and merge features on a remote working copy, through the loopback transport
 // (src/loopback.ts): the real remote scripts against real svnadmin repositories.
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import type { JsonValue } from 'orca'
@@ -87,6 +87,10 @@ test('remote: merge request review and accept, then commit', { skip }, () =>
     const worker = await mountWorker(main, { host: remote(shPath(wc)) })
     const mr = (await worker.request('svn.mergeRequest', { lane: 'b:feature' })) as { commits: { message: string }[]; files: { path: string }[] }
     assert.deepEqual(mr.commits.map((c) => c.message), ['add b', 'add four'])
+    const d = (await worker.request('svn.mergeDiff', { lane: 'b:feature' })) as { path: string }
+    // .orca-svn-diffs under the loopback on Windows, where svn.exe reports the root as C:/… not /c/….
+    assert.match(d.path, /^(\.svn\/orca-diffs|\.orca-svn-diffs)\/merge-feature\.svndiff$/)
+    assert.match(readFileSync(join(wc, d.path), 'utf8'), /^# \^\/trunk\/app -> \^\/branches\/app\/feature\n[\s\S]*Index: a\.txt/)
 
     writeFileSync(join(wc, 'scratch.txt'), 'x\n')
     const r = (await worker.request('svn.mergeAccept', { lane: 'b:feature' })) as { conflicts: string[]; commitMessage: string; state: { files: { path: string; status: string }[] } }

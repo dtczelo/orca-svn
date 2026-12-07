@@ -275,15 +275,23 @@ test('worker: remote workspace: SSH settings, read-only state over ssh, ssh erro
       info: { revision: number }
     }
     assert.equal(ok.status, 'ok')
-    assert.deepEqual(ok.host, { kind: 'ssh', label: 'vm.example', diffs: false, log: false })
+    assert.deepEqual(ok.host, { kind: 'ssh', label: 'vm.example', diffs: true, log: false })
     assert.deepEqual(ok.files, [{ path: 'a.txt', status: 'modified' }])
     assert.equal(ok.info.revision, 1)
     assert.deepEqual(h.data().storage['targets.repo1'], { target: 'vm.example', port: 22 })
 
-    // History works; diffs come later.
+    // History and diffs: the .svndiff is written on the VM and opened by workspace-relative path.
     const graph = (await worker.request('svn.history')) as { revisions: { revision: number }[] }
     assert.deepEqual(graph.revisions.map((r) => r.revision), [1])
-    await assert.rejects(worker.request('svn.diff', { file: 'a.txt' }), /Opening diffs is not available/)
+    const d = (await worker.request('svn.diff', { file: 'a.txt' })) as { path: string }
+    // .orca-svn-diffs under the loopback on Windows, where svn.exe reports the root as C:/… not /c/….
+    assert.match(d.path, /^(\.svn\/orca-diffs|\.orca-svn-diffs)\/wc-a\.txt\.svndiff$/)
+    assert.deepEqual(h.callsOf('editor.open'), [{ workspaceId: `repo1::${path}`, path: d.path }])
+    assert.match(readFileSync(join(wc, d.path), 'utf8'), /^# a\.txt: working copy vs BASE[\s\S]*\+remote edit/)
+    const lane = (graph as unknown as { revisions: { lane: string }[] }).revisions[0].lane
+    const r1 = (await worker.request('svn.openDiff', { lane, revision: 1 })) as { path: string }
+    assert.match(r1.path, /^(\.svn\/orca-diffs|\.orca-svn-diffs)\/r1-.*\.svndiff$/)
+    assert.match(readFileSync(join(wc, r1.path), 'utf8'), /^# r1 on /)
 
     main.options.sshTransport = async () => ({ stdout: '', stderr: 'Host key verification failed.\r\n', code: 255 })
     const bad = (await worker.request('svn.state')) as { status: string; errorKind: string; error: string; host: { label: string } }
