@@ -1,13 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as project from './project'
 import { localHost } from './localHost'
 import { slugify, taskBranchName } from './taskName'
-import { hasSvn } from './testRepo'
+import { hasSvn, layoutRepo } from './testRepo'
 import * as main from './worker'
 
 test('taskBranchName: slugified, typed, validated', () => {
@@ -64,26 +62,6 @@ test('checkoutCommand: a POSIX shell gets the arguments verbatim and runs nothin
   assert.ok(!argv[0].includes('$') && !argv[0].includes('`') && !argv[0].includes('"'))
   assert.equal(decodeURIComponent(argv[0]), url)
 })
-
-/** ^<prefix>/trunk/app (+ ^<prefix>/trunk/other) in a throwaway repo, checked out at app's trunk. */
-function layoutRepo(prefix = '') {
-  const base = mkdtempSync(join(tmpdir(), 'orca-svn-task-'))
-  const repo = join(base, 'repo')
-  execFileSync('svnadmin', ['create', repo])
-  const url = pathToFileURL(repo).href
-  const seed = join(base, 'seed')
-  const top = join(seed, ...prefix.split('/').filter(Boolean))
-  mkdirSync(join(top, 'trunk', 'app'), { recursive: true })
-  mkdirSync(join(top, 'trunk', 'other'), { recursive: true })
-  mkdirSync(join(top, 'branches', 'app'), { recursive: true })
-  mkdirSync(join(top, 'tags'))
-  writeFileSync(join(top, 'trunk', 'app', 'a.txt'), 'one\n')
-  writeFileSync(join(top, 'trunk', 'other', 'o.txt'), 'o\n')
-  execFileSync('svn', ['import', '-q', '-m', 'layout', seed, url])
-  const wc = join(base, 'app')
-  execFileSync('svn', ['checkout', '-q', `${url}${prefix}/trunk/app`, wc])
-  return { url, wc, base }
-}
 
 function host(path: string) {
   return mockHost({

@@ -1,12 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as merge from './merge'
 import type { LogEntry } from './svn'
-import { hasSvn } from './testRepo'
+import { hasSvn, featureRepo } from './testRepo'
 import * as main from './worker'
 
 test('parseRevList and mergeMessage', () => {
@@ -52,30 +50,6 @@ test('checkTarget: trunk only, clean only', () => {
 })
 
 /** A repo with ^/trunk/app and ^/branches/app/feature (two commits on the branch), checked out at trunk. */
-function featureRepo() {
-  const base = mkdtempSync(join(tmpdir(), 'orca-svn-merge-'))
-  const repo = join(base, 'repo')
-  execFileSync('svnadmin', ['create', repo])
-  const url = pathToFileURL(repo).href
-  const seed = join(base, 'seed')
-  mkdirSync(join(seed, 'trunk', 'app'), { recursive: true })
-  mkdirSync(join(seed, 'branches', 'app'), { recursive: true })
-  mkdirSync(join(seed, 'tags'))
-  writeFileSync(join(seed, 'trunk', 'app', 'a.txt'), 'one\ntwo\nthree\n')
-  execFileSync('svn', ['import', '-q', '-m', 'layout', seed, url])
-  execFileSync('svn', ['copy', '-q', '-m', 'branch', `${url}/trunk/app`, `${url}/branches/app/feature`])
-  const bwc = join(base, 'branch')
-  execFileSync('svn', ['checkout', '-q', `${url}/branches/app/feature`, bwc])
-  appendFileSync(join(bwc, 'a.txt'), 'four\n')
-  execFileSync('svn', ['commit', '-q', '-m', 'add four'], { cwd: bwc })
-  writeFileSync(join(bwc, 'b.txt'), 'b\n')
-  execFileSync('svn', ['add', '-q', 'b.txt'], { cwd: bwc })
-  execFileSync('svn', ['commit', '-q', '-m', 'add b'], { cwd: bwc })
-  const wc = join(base, 'trunk')
-  execFileSync('svn', ['checkout', '-q', `${url}/trunk/app`, wc])
-  return { url, wc, bwc }
-}
-
 function host(path: string) {
   return mockHost({
     results: {

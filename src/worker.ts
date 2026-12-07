@@ -547,7 +547,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return svnInvalid(() => guardSwitch(ws, url))
   })
   orca.panels.handle('svn.branchCreate', async ({ name, message }) => {
-    const ws = await localTarget('Creating branches')
+    const ws = await target()
     return svnInvalid(async () => {
       const info = await svn.info(ws.host, ws.path)
       const root = rootOf(info)
@@ -580,7 +580,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('svn.taskBranchCreate', async ({ type, name, message }) => {
     const n = taskBranchName(type, typeof name === 'string' ? name : '')
     if ('error' in n) throw invalid(n.error)
-    const ws = await localTarget('Creating branches')
+    const ws = await target()
     return svnInvalid(async () => {
       const t = await taskScope(ws)
       if (t.scope.branches.some((b) => b.name === n.name)) throw invalid(`Branch ${n.name} already exists in ^${t.base}.`)
@@ -611,7 +611,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.taskBranchSwitch', async ({ lane }) => {
-    const pre = await localTarget('Switching branches')
+    const pre = await target()
     if (typeof lane !== 'string' || !lane.startsWith('b:')) throw invalid('Pick a task branch.')
     if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(pre))
     const url = laneUrl(lane)
@@ -698,7 +698,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.mergeAccept', async ({ lane }) => {
-    const pre = await localTarget('Merging')
+    const pre = await target()
     const p = await svnInvalid(() => mergePair(pre, lane))
     const check = merge.checkTarget(p.info.url, p.target, await svnInvalid(() => svn.status(pre.host, pre.path, options.statusTimeoutMs)))
     if (check) throw invalid(check.block)
@@ -720,7 +720,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('svn.switch', async ({ lane }) => {
     const url = laneUrl(lane)
-    const pre = await localTarget('Switching branches')
+    const pre = await target()
     const check = await svnInvalid(() => guardSwitch(pre, url))
     if (check.block) throw invalid(check.block)
     const { message, state } = await act((ws) => svn.switchTo(ws.host, ws.path, url), (r) => `Switched to ${lane.replace(/^b:/, '')}${r != null ? ` at r${r}` : ''}.`)
