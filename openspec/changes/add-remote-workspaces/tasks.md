@@ -1,0 +1,34 @@
+## 1. P1 — Host seam
+
+- [x] 1.1 `src/host.ts`: `Host` interface, `RunResult`, `SvnRunner`, `IgnoreCheck`, `FolderWatch`, `SvnError`
+- [x] 1.2 `src/localHost.ts`: `localHost(run?, ignored?)`, `defaultRunner`, `gitIgnored`, `svnEnv`
+- [x] 1.3 `svn.ts` on `Host` (re-exports the old names); `svnWithText` for `-F` files; `saveDiff`/`ignoreGit` async via host file ops
+- [x] 1.4 `project.ts` (`readConfig`, `checkoutFolder` async, `createBranch` message text), `merge.ts`, `history.ts` on `Host`
+- [x] 1.5 `worker.ts`: `hostFor`/`target()`, caches/watcher/history keyed by host + path
+- [x] 1.6 Tests: suite on `localHost`; posix path rules on Windows; `runWithText` temp file removed
+
+## 2. P2 — SSH transport, read-only
+
+- [ ] 2.1 `src/ssh.ts`: target validation, `shq`, script builder (`{ exec </dev/null; … }`, `unset LC_ALL; LC_MESSAGES=C`), ssh env (`PROGRAMDATA`, `HOME`), `mapSshError`
+- [ ] 2.2 `SshHost`; workspace → target resolution (runtime ids from `readContext`, `ssh:` host ids); per-workspace config in `storage:own`
+- [ ] 2.3 Panel: "Configure SSH access" form, connection test, host badge, ssh error states
+- [ ] 2.4 Loopback transport tests (local `sh -s`) on real `svnadmin` repos
+
+## 3. P3 — Remote write actions
+
+- [ ] 3.1 update, add, revert, resolve, markDeleted, commit (streamed progress), ignore
+- [ ] 3.2 switch with guard, task branches (checkout over ssh), merge requests
+
+## 4. P4 — Diffs and auto-refresh
+
+- [ ] 4.1 Remote `.svndiff` + `editor.open` (relative path)
+- [ ] 4.2 inotify watcher, polling fallback (network mounts), `workspace.changed` / `editor.save.before`
+
+## 5. P5 — Performance
+
+- [ ] 5.1 Batched `info + status + head`; persistent ssh session with queue and reconnect
+
+## 6. P6 — Hardening and release
+
+- [ ] 6.1 Security review of `ssh.ts`; harden `normalizeRepoPath`
+- [ ] 6.2 README (VM prerequisites), changelog, version

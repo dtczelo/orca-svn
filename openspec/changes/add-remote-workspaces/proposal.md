@@ -1,0 +1,48 @@
+## Why
+
+The SVN panel only works on a working copy on the machine that runs Orca. Remote SVN
+workspaces (paired Orca runtimes reached through an SSH tunnel, or `ssh:` workspaces) show
+"Remote workspaces are not supported yet". The plugin worker always runs on the desktop
+(plugins cannot run on a paired runtime), and the host API gives no command execution or file
+access on a remote host, so the worker has to run svn on the VM itself, over SSH.
+
+P0 spike findings: `docs/spike-ssh.md` on branch `spike/ssh`.
+
+## What Changes
+
+- **P1 (done)** A `Host` seam (`src/host.ts`) under all svn and working-copy access: `run`,
+  `runWithText` (temp file for `-F`), `gitIgnored`, file ops, `watch`, and the machine's `path`
+  rules. `LocalHost` (`src/localHost.ts`) keeps today's behaviour. `svn.ts`, `project.ts`,
+  `merge.ts`, `history.ts` take a `Host`; path checks take its path rules (posix paths work on
+  Windows). The worker resolves a `Target` (workspace + host); caches, the watcher and the history
+  cursor are keyed by host + path.
+- **P2** `SshHost` over the system ssh client (one script on stdin per call, `BatchMode`, no
+  shell on the desktop side), remote target configuration per workspace in the panel, connection
+  test, read-only features (state, changes, behind, history, branches).
+- **P3** Remote write actions (update, add, revert, resolve, commit with heredoc message, ignore,
+  switch, task branches, merge requests).
+- **P4** Remote diffs in the SVN Diff editor (`editor.open` with a workspace-relative path) and
+  auto-refresh (inotify, polling, Orca events).
+- **P5** Persistent ssh session and batched state reads.
+- **P6** Hardening, README, release.
+
+## Out of scope
+
+- Windows VMs over SSH, ssh password auth, `svn+ssh://` repositories needing agent forwarding.
+- Hiding the SVN sidebar tabs outside SVN workspaces (no Orca API for it yet).
+
+## Capabilities
+
+### New Capabilities
+<!-- none -->
+
+### Modified Capabilities
+- `svn-panel`: remote workspaces become supported.
+
+## Impact
+
+- P1: new `src/host.ts`, `src/localHost.ts`; refactor of `svn.ts`, `project.ts`, `merge.ts`,
+  `history.ts`, `worker.ts`, `watch.ts`. No manifest or capability change.
+- Later: new `src/ssh.ts`, panel configuration UI, protocol messages; `contributes.hooks` for
+  `editor.save.before` (new approval).
+- Depends on the fixes `fix-checkout-command-quoting` and `fix-svn-message-language`.

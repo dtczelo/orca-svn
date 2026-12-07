@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as project from './project'
 import { loadHistory } from './history'
-import { defaultRunner, type ListEntry } from './svn'
+import { localHost, type ListEntry } from './svn'
 import { hasSvn } from './testRepo'
 
 const KNOWN = ['clinicsys', 'hris', 'ess', 'home-ams-back-office']
@@ -79,11 +79,11 @@ test('newBranchPath and name checks', () => {
   assert.equal(project.normalizeRepoPath('^/branches/../trunk'), null)
 })
 
-test('readConfig: branchesPath override from .orca-svn.json', () => {
+test('readConfig: branchesPath override from .orca-svn.json', async () => {
   const d = mkdtempSync(join(tmpdir(), 'orca-svn-cfg-'))
   writeFileSync(join(d, '.orca-svn.json'), JSON.stringify({ branchesPath: '^/branches/clinicsys' }))
-  assert.deepEqual(project.readConfig([d]), { branchesPath: '/branches/clinicsys' })
-  assert.deepEqual(project.readConfig([mkdtempSync(join(tmpdir(), 'orca-svn-cfg-'))]), {})
+  assert.deepEqual(await project.readConfig(localHost(), [d]), { branchesPath: '/branches/clinicsys' })
+  assert.deepEqual(await project.readConfig(localHost(), [mkdtempSync(join(tmpdir(), 'orca-svn-cfg-'))]), {})
 })
 
 /** A local multi-project repo shaped like amsplus: trunk/{clinicsys,hris}, three legacy HRIS branches. */
@@ -111,7 +111,7 @@ function amsRepo() {
 
 test('real repo: scope, history, guard and branch creation per project', { skip: !hasSvn() }, async () => {
   const { url, wc, hwc } = amsRepo()
-  const run = defaultRunner
+  const run = localHost()
 
   const cs = await project.projectScope(run, wc, url, '^/trunk/clinicsys')
   assert.equal(cs?.loc.project, 'clinicsys')

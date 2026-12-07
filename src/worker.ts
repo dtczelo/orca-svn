@@ -1,10 +1,10 @@
 // The plugin's worker: reads SVN state for the focused workspace and runs svn actions.
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { ActionResult, SvnInfo, SvnState } from './protocol'
-import { isAbsolute, relative } from 'node:path'
 import * as svn from './svn'
 import { loadHistory, parseLayout, loadMore, type GraphInput, type LaneUrls } from './history'
-import { watchFolder, type FolderWatch } from './watch'
+import type { FolderWatch, Host } from './host'
+import { localHost } from './localHost'
 import * as project from './project'
 import * as merge from './merge'
 import { taskBranchName } from './taskName'
@@ -22,9 +22,10 @@ export const options: { runner: svn.SvnRunner; watchDelayMs: number; statusTimeo
   statusTimeoutMs: svn.DEFAULT_TIMEOUT_MS
 }
 
-let current: FolderWatch | null = null
+/** The running watcher and the host key + path it watches. */
+let current: { key: string; watch: FolderWatch } | null = null
 function stopWatching(): void {
-  current?.close()
+  current?.watch.close()
   current = null
 }
 export function deactivate(): void {
@@ -32,6 +33,8 @@ export function deactivate(): void {
 }
 
 type Focus = { workspaceId: string; path: string; hostId: string | null; name: string }
+/** A workspace svn can work on: where it is and the machine it is on. */
+type Target = Focus & { host: Host }
 
 async function focused(orca: OrcaWorkerApi): Promise<Focus | null> {
   const ctx = await orca.host.call('workspace.readContext')
@@ -43,22 +46,27 @@ async function focused(orca: OrcaWorkerApi): Promise<Focus | null> {
 }
 
 const isRemote = (ws: Focus) => !!ws.hostId && ws.hostId !== 'local'
+/** The machine a workspace's working copy is on; null when the plugin cannot reach it yet. */
+function hostFor(ws: Focus): Host | null {
+  return isRemote(ws) ? null : localHost(options.runner)
+}
 const invalid = (message: string) => Object.assign(new Error(message), { code: 'invalid_params' })
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
 /** Server HEAD per URL, cached for a minute so file edits do not hit the server; null when offline. */
 const heads = new Map<string, { at: number; head: number | null }>()
 export const HEAD_TTL_MS = 60_000
-async function headOf(cwd: string, url: string): Promise<number | null> {
-  const hit = heads.get(url)
+async function headOf(host: Host, cwd: string, url: string): Promise<number | null> {
+  const key = `${host.key} ${url}`
+  const hit = heads.get(key)
   if (hit && Date.now() - hit.at < HEAD_TTL_MS) return hit.head
   let head: number | null = null
   try {
-    head = await svn.headRevision(options.runner, cwd, url)
+    head = await svn.headRevision(host, cwd, url)
   } catch {
     head = null
   }
-  heads.set(url, { at: Date.now(), head })
+  heads.set(key, { at: Date.now(), head })
   return head
 }
 /** Forget cached HEADs: after an update, switch or commit the answer changes. */
@@ -75,11 +83,11 @@ export function rootOf(info: { url: string; relativeUrl: string }): string {
 /** ^/trunk children per repository root, cached so state reads stay cheap. */
 const projectLists = new Map<string, { at: number; list: string[] }>()
 export const PROJECTS_TTL_MS = 10 * 60_000
-async function projectsOf(cwd: string, root: string, prefix: string): Promise<string[]> {
-  const key = root + prefix
+async function projectsOf(host: Host, cwd: string, root: string, prefix: string): Promise<string[]> {
+  const key = `${host.key} ${root}${prefix}`
   const hit = projectLists.get(key)
   if (hit && Date.now() - hit.at < PROJECTS_TTL_MS) return hit.list
-  const list = await project.knownProjects(options.runner, cwd, root, prefix)
+  const list = await project.knownProjects(host, cwd, root, prefix)
   projectLists.set(key, { at: Date.now(), list })
   return list
 }
@@ -87,10 +95,10 @@ export function forgetProjects(): void {
   projectLists.clear()
 }
 
-async function whereOf(cwd: string, info: SvnInfo): Promise<SvnState['where']> {
+async function whereOf(host: Host, cwd: string, info: SvnInfo): Promise<SvnState['where']> {
   const guess = project.detectProject(info.relativeUrl)
   if (!guess) return undefined
-  const loc = project.detectProject(info.relativeUrl, await projectsOf(cwd, rootOf(info), guess.prefix)) ?? guess
+  const loc = project.detectProject(info.relativeUrl, await projectsOf(host, cwd, rootOf(info), guess.prefix)) ?? guess
   return { project: loc.project, line: loc.name }
 }
 
@@ -100,10 +108,11 @@ export async function readState(orca: OrcaWorkerApi): Promise<SvnState> {
     const ws = await focused(orca)
     if (!ws) return { status: 'no-workspace', files: [] }
     workspace = ws.name
-    if (isRemote(ws)) return { status: 'remote', workspace, files: [] }
-    const info = await svn.info(options.runner, ws.path)
-    const files = await svn.status(options.runner, ws.path, options.statusTimeoutMs)
-    const [head, where] = await Promise.all([headOf(ws.path, info.url), whereOf(ws.path, info)])
+    const host = hostFor(ws)
+    if (!host) return { status: 'remote', workspace, files: [] }
+    const info = await svn.info(host, ws.path)
+    const files = await svn.status(host, ws.path, options.statusTimeoutMs)
+    const [head, where] = await Promise.all([headOf(host, ws.path, info.url), whereOf(host, ws.path, info)])
     const rev = info.revision ?? 0
     return { status: 'ok', workspace, info, files, ...(where ? { where } : {}), ...(head != null && rev < head ? { behind: { head } } : {}) }
   } catch (err) {
@@ -138,27 +147,30 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Watch the focused local workspace when it is a working copy; no-op when already watched. */
   const retarget = async (state?: SvnState): Promise<void> => {
-    let target: string | null = null
+    let target: { host: Host; path: string } | null = null
     try {
       const ws = await focused(orca)
+      const host = ws && hostFor(ws)
       const ok = state ? state.status === 'ok' : true
-      if (ws && !isRemote(ws) && ok) target = ws.path
+      if (ws && host && ok) target = { host, path: ws.path }
     } catch {
       target = null
     }
-    if (current?.path === target) return
+    const key = target && `${target.host.key} ${target.path}`
+    if ((current?.key ?? null) === key) return
     stopWatching()
-    if (!target) return
+    if (!target || !key) return
     try {
-      current = watchFolder(
-        target,
+      const watch = target.host.watch(
+        target.path,
         () => void post(),
         (err) => {
-          current = null
+          if (current?.watch === watch) current = null
           orca.log(`svn watch stopped: ${err.message}`)
         },
         options.watchDelayMs
       )
+      current = { key, watch }
     } catch (err) {
       orca.log(`svn watch failed: ${errText(err)}`)
     }
@@ -170,17 +182,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     return state
   }
 
-  /** The focused local workspace, or an error the panel shows. */
-  const local = async (): Promise<Focus> => {
+  /** The focused workspace and its host, or an error the panel shows. */
+  const target = async (): Promise<Target> => {
     const ws = await focused(orca)
     if (!ws) throw invalid('No workspace is focused.')
-    if (isRemote(ws)) throw invalid('Remote workspaces are not supported yet.')
-    return ws
+    const host = hostFor(ws)
+    if (!host) throw invalid('Remote workspaces are not supported yet.')
+    return { ...ws, host }
   }
 
   /** Runs an action, then answers with its message and fresh state. svn errors become messages. */
-  const act = async <T>(fn: (ws: Focus) => Promise<T>, message: (r: T) => string): Promise<ActionResult & { value?: T }> => {
-    const ws = await local()
+  const act = async <T>(fn: (ws: Target) => Promise<T>, message: (r: T) => string): Promise<ActionResult & { value?: T }> => {
+    const ws = await target()
     try {
       const value = await fn(ws)
       forgetHeads()
@@ -195,7 +208,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const doUpdate = () =>
     act(
-      (ws) => svn.update(options.runner, ws.path),
+      (ws) => svn.update(ws.host, ws.path),
       (r) =>
         (r.revision != null ? `Updated to revision ${r.revision}.` : 'Updated.') +
         (r.conflicts.length ? ` Conflicts: ${r.conflicts.join(', ')}` : '')
@@ -228,7 +241,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (waiting) tell()
         }
         try {
-          return await svn.commit(options.runner, ws.path, files, message, toAdd, undefined, toDelete, onOutput)
+          return await svn.commit(ws.host, ws.path, files, message, toAdd, undefined, toDelete, onOutput)
         } finally {
           clearTimeout(timer)
         }
@@ -238,37 +251,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { message: r.message, state: r.state, revision: r.value ?? null }
   })
   orca.panels.handle('svn.revert', async ({ files }) => {
-    const { message, state } = await act((ws) => svn.revert(options.runner, ws.path, files), () => `Reverted ${plural(files.length, 'file')}.`)
+    const { message, state } = await act((ws) => svn.revert(ws.host, ws.path, files), () => `Reverted ${plural(files.length, 'file')}.`)
     return { message, state }
   })
   orca.panels.handle('svn.markDeleted', async ({ files }) => {
     const { message, state } = await act(
-      (ws) => svn.markDeleted(options.runner, ws.path, files),
+      (ws) => svn.markDeleted(ws.host, ws.path, files),
       () => `Marked ${plural(files.length, 'file')} as deleted.`
     )
     return { message, state }
   })
   orca.panels.handle('svn.add', async ({ files }) => {
-    const { message, state } = await act((ws) => svn.add(options.runner, ws.path, files), () => `Added ${plural(files.length, 'file')}.`)
+    const { message, state } = await act((ws) => svn.add(ws.host, ws.path, files), () => `Added ${plural(files.length, 'file')}.`)
     return { message, state }
   })
   orca.panels.handle('svn.resolve', async ({ files }) => {
     const { message, state } = await act(
-      (ws) => svn.resolveConflict(options.runner, ws.path, files),
+      (ws) => svn.resolveConflict(ws.host, ws.path, files),
       () => `Marked ${plural(files.length, 'file')} resolved.`
     )
     return { message, state }
   })
 
   const openTerminal = async (title: string, command: string) => {
-    const ws = await local()
+    const ws = await target()
     return orca.host.call('terminal.create', { workspaceId: ws.workspaceId, title, command })
   }
   /** Saves `content` as a .svndiff file and opens it in an SVN Diff editor tab. */
-  const openDiffTab = async (ws: { path: string; workspaceId: string }, wcRoot: string | undefined, name: string, content: string) => {
-    const file = svn.saveDiff(svn.diffDir(ws.path, wcRoot), name, content)
-    const rel = relative(ws.path, file).replace(/\\/g, '/')
-    const inside = !(rel.startsWith('..') || isAbsolute(rel))
+  const openDiffTab = async (ws: Target, wcRoot: string | undefined, name: string, content: string) => {
+    const p = ws.host.path
+    const file = await svn.saveDiff(ws.host, svn.diffDir(ws.path, wcRoot ?? '', p), name, content)
+    const rel = p.relative(ws.path, file).replace(/\\/g, '/')
+    const inside = !(rel.startsWith('..') || p.isAbsolute(rel))
     orca.log(`openDiff: wrote ${file} (${content.length} bytes); opening in workspace ${ws.workspaceId}`)
     // Try the workspace-relative path first, then the absolute one.
     const tries = inside ? [rel, file] : [file]
@@ -286,9 +300,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     throw invalid(`Orca could not open ${rel}: ${errText(last)}`)
   }
   orca.panels.handle('svn.diff', async ({ file }) => {
-    const ws = await local()
+    const ws = await target()
     return svnInvalid(async () => {
-      const [{ text, truncated }, info] = await Promise.all([svn.diffWorking(options.runner, ws.path, file, 20_000_000), svn.info(options.runner, ws.path)])
+      const [{ text, truncated }, info] = await Promise.all([svn.diffWorking(ws.host, ws.path, file, 20_000_000), svn.info(ws.host, ws.path)])
       const header = `# ${file}: working copy vs BASE\n` + (truncated ? '# Cut off at 20 MB.\n' : '') + '\n'
       const name = `wc-${file.replace(/[^\w.-]+/g, '_')}.svndiff`
       return openDiffTab(ws, info.root, name, header + (text || '# No content changes.\n'))
@@ -301,7 +315,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let laneUrls: LaneUrls = new Map()
   /** Lane id → URL from the last `svn.branches` (the panel's switcher). */
   let branchUrls = new Map<string, string>()
-  let historyInput: { path: string; input: GraphInput } | null = null
+  /** The last history load and the host key + path it was for. */
+  let historyInput: { key: string; input: GraphInput } | null = null
+  const wsKey = (ws: Target) => `${ws.host.key} ${ws.path}`
 
   const laneUrl = (lane: string) => {
     const url = laneUrls.get(lane) ?? branchUrls.get(lane)
@@ -321,31 +337,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
   orca.panels.handle('svn.history', async () => {
-    const ws = await local()
+    const ws = await target()
     return svnInvalid(async () => {
       const { graph, urls, input } = await loadHistory(
-        options.runner,
+        ws.host,
         ws.path,
         (p) => orca.panels.post('svn.historyProgress', p),
         (g) => orca.panels.post('svn.historyPartial', g),
-        await configOf(ws.path)
+        await configOf(ws)
       )
       laneUrls = urls
-      historyInput = { path: ws.path, input }
+      historyInput = { key: wsKey(ws), input }
       return graph
     })
   })
   orca.panels.handle('svn.historyMore', async () => {
-    const ws = await local()
+    const ws = await target()
     const last = historyInput
-    if (!last || last.path !== ws.path) throw invalid('Load the history first.')
-    return svnInvalid(() => loadMore(options.runner, ws.path, last.input, laneUrls))
+    if (!last || last.key !== wsKey(ws)) throw invalid('Load the history first.')
+    return svnInvalid(() => loadMore(ws.host, ws.path, last.input, laneUrls))
   })
   orca.panels.handle('svn.revision', async ({ lane, revision }) => {
-    const ws = await local()
+    const ws = await target()
     const rev = checkRev(revision)
     return svnInvalid(async () => {
-      const [e] = await svn.log(options.runner, ws.path, laneUrl(lane), { limit: 1, verbose: true, revision: rev })
+      const [e] = await svn.log(ws.host, ws.path, laneUrl(lane), { limit: 1, verbose: true, revision: rev })
       if (!e) throw invalid(`Revision ${rev} not found.`)
       return {
         revision: e.revision,
@@ -357,13 +373,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.openDiff', async ({ lane, revision }) => {
-    const ws = await local()
+    const ws = await target()
     const rev = checkRev(revision)
     const url = laneUrl(lane)
     return svnInvalid(async () => {
       const [{ text, truncated }, info] = await Promise.all([
-        svn.diffRevision(options.runner, ws.path, url, rev, 20_000_000),
-        svn.info(options.runner, ws.path)
+        svn.diffRevision(ws.host, ws.path, url, rev, 20_000_000),
+        svn.info(ws.host, ws.path)
       ])
       const header = `# r${rev} on ${lane.replace(/^b:/, '')}  (${url})\n` + (truncated ? '# Cut off at 20 MB.\n' : '') + '\n'
       const name = `r${rev}-${lane.replace(/^b:/, '').replace(/[^\w.-]+/g, '_')}.svndiff`
@@ -371,46 +387,47 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   /** Per-working-copy config (.orca-svn.json in the workspace or .svn/orca-svn.json in the WC root). */
-  async function configOf(path: string): Promise<project.ProjectConfig> {
+  async function configOf(ws: Target): Promise<project.ProjectConfig> {
     let wcRoot: string | undefined
     try {
-      wcRoot = (await svn.info(options.runner, path)).root
+      wcRoot = (await svn.info(ws.host, ws.path)).root
     } catch {
       wcRoot = undefined
     }
-    return project.readConfig([path, wcRoot])
+    return project.readConfig(ws.host, [ws.path, wcRoot])
   }
 
   /** The switch guard: same project only, no secret-file edits, warn on other local changes. */
-  const guardSwitch = async (path: string, url: string): Promise<project.SwitchCheck> => {
-    const info = await svn.info(options.runner, path)
+  const guardSwitch = async (ws: Target, url: string): Promise<project.SwitchCheck> => {
+    const { host, path } = ws
+    const info = await svn.info(host, path)
     const root = rootOf(info)
     if (!url.startsWith(root)) return { block: 'Switch blocked: the target is in another repository.' }
     const target = url.slice(root.length) || '/'
     const here = project.detectProject(info.relativeUrl)
     if (here) {
-      const known = await projectsOf(path, root, here.prefix)
+      const known = await projectsOf(host, path, root, here.prefix)
       const loc = project.detectProject(info.relativeUrl, known)
       if (loc?.project) {
-        const block = project.checkProject(loc.project, target, await project.copySource(options.runner, path, root, target), known)
+        const block = project.checkProject(loc.project, target, await project.copySource(host, path, root, target), known)
         if (block) return { block }
       }
     }
-    return project.checkLocalChanges(await svn.status(options.runner, path, options.statusTimeoutMs))
+    return project.checkLocalChanges(await svn.status(host, path, options.statusTimeoutMs))
   }
   orca.panels.handle('svn.switchCheck', async ({ lane }) => {
-    const ws = await local()
+    const ws = await target()
     const url = laneUrl(lane)
-    return svnInvalid(() => guardSwitch(ws.path, url))
+    return svnInvalid(() => guardSwitch(ws, url))
   })
   orca.panels.handle('svn.branchCreate', async ({ name, message }) => {
-    const ws = await local()
+    const ws = await target()
     return svnInvalid(async () => {
-      const info = await svn.info(options.runner, ws.path)
+      const info = await svn.info(ws.host, ws.path)
       const root = rootOf(info)
-      const scope = await project.projectScope(options.runner, ws.path, root, info.relativeUrl, await configOf(ws.path))
+      const scope = await project.projectScope(ws.host, ws.path, root, info.relativeUrl, await configOf(ws))
       if (!scope) throw invalid('New branch needs a project working copy (^/trunk/<project> or one of its branches).')
-      const r = await project.createBranch(options.runner, ws.path, root, scope, name, message)
+      const r = await project.createBranch(ws.host, ws.path, root, scope, name, message)
       forgetHeads()
       return { message: `Created ^${r.path}${r.revision != null ? ` at r${r.revision}` : ''} from ^${scope.trunkPath}.`, path: r.path, revision: r.revision }
     })
@@ -418,37 +435,37 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---------- Task branches ----------
   /** This working copy's project scope and where its task branches go ("^/…" paths without "^"). */
-  const taskScope = async (path: string) => {
-    const info = await svn.info(options.runner, path)
+  const taskScope = async (ws: Target) => {
+    const info = await svn.info(ws.host, ws.path)
     const root = rootOf(info)
-    const config = await configOf(path)
-    const scope = await project.projectScope(options.runner, path, root, info.relativeUrl, config)
+    const config = await configOf(ws)
+    const scope = await project.projectScope(ws.host, ws.path, root, info.relativeUrl, config)
     if (!scope || (scope.loc.line !== 'trunk' && scope.loc.line !== 'branch'))
       throw invalid('New task branch needs a project working copy: ^/trunk/<project> or one of its branches.')
     return { root, scope, base: config.branchesPath ?? project.branchesBase(scope.loc) }
   }
   orca.panels.handle('svn.taskBranchInfo', async () => {
-    const ws = await local()
+    const ws = await target()
     return svnInvalid(async () => {
-      const t = await taskScope(ws.path)
+      const t = await taskScope(ws)
       return { project: t.scope.loc.project, base: `^${t.base}`, trunk: `^${t.scope.trunkPath}` }
     })
   })
   orca.panels.handle('svn.taskBranchCreate', async ({ type, name, message }) => {
     const n = taskBranchName(type, typeof name === 'string' ? name : '')
     if ('error' in n) throw invalid(n.error)
-    const ws = await local()
+    const ws = await target()
     return svnInvalid(async () => {
-      const t = await taskScope(ws.path)
+      const t = await taskScope(ws)
       if (t.scope.branches.some((b) => b.name === n.name)) throw invalid(`Branch ${n.name} already exists in ^${t.base}.`)
       const msg = message?.trim() || `Create ${type} branch ${n.name} for ${t.scope.loc.project} from ^${t.scope.trunkPath}`
-      const r = await project.createBranch(options.runner, ws.path, t.root, t.scope, n.name, msg, t.base)
+      const r = await project.createBranch(ws.host, ws.path, t.root, t.scope, n.name, msg, t.base)
       forgetHeads()
-      await listBranches(ws.path)
+      await listBranches(ws)
       const lane = `b:${n.name}`
       const url = branchUrls.get(lane) ?? t.root.replace(/\/+$/, '') + r.path
       branchUrls.set(lane, url)
-      const folder = project.checkoutFolder(ws.path, n.name)
+      const folder = await project.checkoutFolder(ws.path, n.name, (f) => ws.host.exists(f), ws.host.path)
       // The branch exists now: an unsafe folder name only drops the paste-ready command.
       let command: string
       try {
@@ -468,41 +485,42 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.taskBranchSwitch', async ({ lane }) => {
-    const pre = await local()
+    const pre = await target()
     if (typeof lane !== 'string' || !lane.startsWith('b:')) throw invalid('Pick a task branch.')
-    if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(pre.path))
+    if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(pre))
     const url = laneUrl(lane)
-    const blockers = project.switchBlockers(await svnInvalid(() => svn.status(options.runner, pre.path, options.statusTimeoutMs)))
+    const blockers = project.switchBlockers(await svnInvalid(() => svn.status(pre.host, pre.path, options.statusTimeoutMs)))
     if (blockers.length)
       return { blockers, block: `Commit or revert local changes first (${blockers.length} changed). Unversioned files stay and do not block.` }
-    const check = await svnInvalid(() => guardSwitch(pre.path, url))
+    const check = await svnInvalid(() => guardSwitch(pre, url))
     if (check.block) return { blockers: [], block: check.block }
-    const r = await act((ws) => svn.switchTo(options.runner, ws.path, url), (rev) => `Switched to ${lane.slice(2)}${rev != null ? ` at r${rev}` : ''}.`)
+    const r = await act((ws) => svn.switchTo(ws.host, ws.path, url), (rev) => `Switched to ${lane.slice(2)}${rev != null ? ` at r${rev}` : ''}.`)
     return { blockers: [], result: { message: r.message, state: r.state } }
   })
   orca.panels.handle('svn.taskBranchCheckout', async ({ lane }) => {
-    const ws = await local()
+    const ws = await target()
     if (typeof lane !== 'string' || !lane.startsWith('b:')) throw invalid('Pick a task branch.')
-    if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(ws.path))
+    if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(ws))
     const url = laneUrl(lane)
-    const folder = await svnInvalid(async () => project.checkoutFolder(ws.path, lane.slice(2)))
+    const folder = await svnInvalid(async () => project.checkoutFolder(ws.path, lane.slice(2), (f) => ws.host.exists(f), ws.host.path))
     const command = await svnInvalid(async () => project.checkoutCommand(url, folder))
     const { terminalId } = await orca.host.call('terminal.create', { workspaceId: ws.workspaceId, title: `svn checkout ${lane.slice(2)}`, command })
     return { terminalId, folder, command }
   })
 
   orca.panels.handle('svn.branches', async () => {
-    const ws = await local()
-    return svnInvalid(() => listBranches(ws.path))
+    const ws = await target()
+    return svnInvalid(() => listBranches(ws))
   })
   /** Fills branchUrls with this project's trunk and branches and returns the switcher targets. */
-  async function listBranches(path: string) {
-    const info = await svn.info(options.runner, path)
+  async function listBranches(ws: Target) {
+    const { host, path } = ws
+    const info = await svn.info(host, path)
     const root = rootOf(info)
     const current = '/' + info.relativeUrl.replace(/^\^/, '').split('/').filter(Boolean).join('/')
     const urlOf = (p: string) => root.replace(/\/+$/, '') + p
     const lines: { id: string; name: string; path: string }[] = []
-    const scope = await project.projectScope(options.runner, path, root, info.relativeUrl, await configOf(path))
+    const scope = await project.projectScope(host, path, root, info.relativeUrl, await configOf(ws))
     if (scope) {
       lines.push({ id: 'trunk', name: 'trunk', path: scope.trunkPath })
       for (const b of [...scope.branches].sort((x, y) => x.name.localeCompare(y.name))) lines.push({ id: `b:${b.name}`, name: b.name, path: b.path })
@@ -510,7 +528,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const layout = parseLayout(info.relativeUrl)
       if (layout) {
         lines.push({ id: 'trunk', name: 'trunk', path: `${layout.prefix}/trunk${layout.suffix}` })
-        const ls = await svn.list(options.runner, path, urlOf(`${layout.prefix}/branches`)).catch(() => [])
+        const ls = await svn.list(host, path, urlOf(`${layout.prefix}/branches`)).catch(() => [])
         for (const e of ls.filter((e) => e.kind === 'dir').sort((x, y) => x.name.localeCompare(y.name)))
           lines.push({ id: `b:${e.name}`, name: e.name, path: `${layout.prefix}/branches/${e.name}${layout.suffix}` })
       }
@@ -521,32 +539,32 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---------- Merge requests ----------
   /** Branch lane and its trunk as URLs and ^/ paths; loads the branch list when needed. */
-  const mergePair = async (path: string, lane: string) => {
+  const mergePair = async (ws: Target, lane: string) => {
     if (typeof lane !== 'string' || !lane.startsWith('b:')) throw invalid('Pick a branch to review.')
-    if (!branchUrls.has(lane) || !branchUrls.has('trunk')) await listBranches(path)
+    if (!branchUrls.has(lane) || !branchUrls.has('trunk')) await listBranches(ws)
     const source = branchUrls.get(lane)
     const target = branchUrls.get('trunk')
     if (!source || !target) throw invalid('Unknown branch; reload the branches.')
-    const info = await svn.info(options.runner, path)
+    const info = await svn.info(ws.host, ws.path)
     const root = rootOf(info).replace(/\/+$/, '')
     const rel = (u: string) => (u.startsWith(root) ? u.slice(root.length) || '/' : u)
     return { source, target, info, sourcePath: rel(source), targetPath: rel(target) }
   }
   orca.panels.handle('svn.mergeRequest', async ({ lane }) => {
-    const ws = await local()
+    const ws = await target()
     return svnInvalid(async () => {
-      const p = await mergePair(ws.path, lane)
-      const { commits, files } = await merge.pending(options.runner, ws.path, p.source, p.sourcePath, p.target)
-      const check = merge.checkTarget(p.info.url, p.target, await svn.status(options.runner, ws.path, options.statusTimeoutMs))
+      const p = await mergePair(ws, lane)
+      const { commits, files } = await merge.pending(ws.host, ws.path, p.source, p.sourcePath, p.target)
+      const check = merge.checkTarget(p.info.url, p.target, await svn.status(ws.host, ws.path, options.statusTimeoutMs))
       const extra = check ? { block: check.block, ...(check.blockers.length ? { blockers: check.blockers } : {}) } : {}
       return { lane, source: `^${p.sourcePath}`, target: `^${p.targetPath}`, commits, files, ...extra }
     })
   })
   orca.panels.handle('svn.mergeDiff', async ({ lane }) => {
-    const ws = await local()
+    const ws = await target()
     return svnInvalid(async () => {
-      const p = await mergePair(ws.path, lane)
-      const out = await svn.svn(options.runner, ['diff', `--old=${p.target}`, `--new=${p.source}`], ws.path, svn.LONG_TIMEOUT_MS)
+      const p = await mergePair(ws, lane)
+      const out = await svn.svn(ws.host, ['diff', `--old=${p.target}`, `--new=${p.source}`], ws.path, svn.LONG_TIMEOUT_MS)
       const max = 20_000_000
       const header = `# ^${p.targetPath} -> ^${p.sourcePath}\n` + (out.length > max ? '# Cut off at 20 MB.\n' : '') + '\n'
       const name = `merge-${lane.replace(/^b:/, '').replace(/[^\w.-]+/g, '_')}.svndiff`
@@ -554,17 +572,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.mergeAccept', async ({ lane }) => {
-    const pre = await local()
-    const p = await svnInvalid(() => mergePair(pre.path, lane))
-    const check = merge.checkTarget(p.info.url, p.target, await svnInvalid(() => svn.status(options.runner, pre.path, options.statusTimeoutMs)))
+    const pre = await target()
+    const p = await svnInvalid(() => mergePair(pre, lane))
+    const check = merge.checkTarget(p.info.url, p.target, await svnInvalid(() => svn.status(pre.host, pre.path, options.statusTimeoutMs)))
     if (check) throw invalid(check.block)
-    const revs = await svnInvalid(() => merge.eligibleRevisions(options.runner, pre.path, p.source, p.target))
+    const revs = await svnInvalid(() => merge.eligibleRevisions(pre.host, pre.path, p.source, p.target))
     if (!revs.length) throw invalid('Nothing to merge: trunk already has every commit of this branch.')
     const commitMessage = merge.mergeMessage(`^${p.sourcePath}`, `^${p.targetPath}`, revs)
     const r = await act(
       async (ws) => {
-        await svn.update(options.runner, ws.path)
-        return merge.mergeInto(options.runner, ws.path, p.source)
+        await svn.update(ws.host, ws.path)
+        return merge.mergeInto(ws.host, ws.path, p.source)
       },
       (m) =>
         m.conflicts.length
@@ -576,10 +594,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('svn.switch', async ({ lane }) => {
     const url = laneUrl(lane)
-    const pre = await local()
-    const check = await svnInvalid(() => guardSwitch(pre.path, url))
+    const pre = await target()
+    const check = await svnInvalid(() => guardSwitch(pre, url))
     if (check.block) throw invalid(check.block)
-    const { message, state } = await act((ws) => svn.switchTo(options.runner, ws.path, url), (r) => `Switched to ${lane.replace(/^b:/, '')}${r != null ? ` at r${r}` : ''}.`)
+    const { message, state } = await act((ws) => svn.switchTo(ws.host, ws.path, url), (r) => `Switched to ${lane.replace(/^b:/, '')}${r != null ? ` at r${r}` : ''}.`)
     return { message, state }
   })
 
@@ -589,11 +607,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       async (ws) => {
         const parts: string[] = []
         if (target !== 'svn') {
-          const added = svn.ignoreGit(ws.path, files)
+          const added = await svn.ignoreGit(ws.host, ws.path, files)
           parts.push(added.length ? `Added ${added.join(', ')} to .gitignore.` : 'Already in .gitignore.')
         }
         if (target !== 'git') {
-          const added = await svn.ignoreSvn(options.runner, ws.path, files)
+          const added = await svn.ignoreSvn(ws.host, ws.path, files)
           parts.push(added.length ? `Added ${added.join(', ')} to svn:ignore.` : 'Already in svn:ignore.')
         }
         return parts

@@ -3,10 +3,11 @@
 // (svn.commit), so whatever guards commits (the panel, an agent guard) still applies.
 import type { MergeCommit, MergeFile, SvnFile } from './protocol'
 import * as svn from './svn'
+import type { Host } from './host'
 
 /** Revisions on `source` not yet merged into `target` (`svn mergeinfo --show-revs eligible`). */
-export async function eligibleRevisions(run: svn.SvnRunner, cwd: string, source: string, target: string): Promise<number[]> {
-  const out = await svn.svn(run, ['mergeinfo', '--show-revs', 'eligible', source, target], cwd, svn.LONG_TIMEOUT_MS)
+export async function eligibleRevisions(host: Host, cwd: string, source: string, target: string): Promise<number[]> {
+  const out = await svn.svn(host, ['mergeinfo', '--show-revs', 'eligible', source, target], cwd, svn.LONG_TIMEOUT_MS)
   return parseRevList(out)
 }
 
@@ -21,18 +22,18 @@ export function parseRevList(out: string): number[] {
 
 /** Eligible commits (newest first) and the files they touch, relative to the branch root. */
 export async function pending(
-  run: svn.SvnRunner,
+  host: Host,
   cwd: string,
   source: string,
   sourcePath: string,
   target: string
 ): Promise<{ commits: MergeCommit[]; files: MergeFile[] }> {
-  const revs = await eligibleRevisions(run, cwd, source, target)
+  const revs = await eligibleRevisions(host, cwd, source, target)
   if (!revs.length) return { commits: [], files: [] }
   const want = new Set(revs)
   const lo = Math.min(...revs)
   const hi = Math.max(...revs)
-  const xml = await svn.svn(run, ['log', '--xml', '-v', '-r', `${hi}:${lo}`, source], cwd, svn.LONG_TIMEOUT_MS)
+  const xml = await svn.svn(host, ['log', '--xml', '-v', '-r', `${hi}:${lo}`, source], cwd, svn.LONG_TIMEOUT_MS)
   const entries = svn.parseLog(xml).filter((e) => want.has(e.revision))
   return {
     commits: entries.map((e) => ({ revision: e.revision, author: e.author, date: e.date, message: e.message })),
@@ -68,8 +69,8 @@ export function checkTarget(wcUrl: string, targetUrl: string, files: readonly Sv
 }
 
 /** `svn merge SOURCE .` with conflicts postponed; returns conflicted paths. */
-export async function mergeInto(run: svn.SvnRunner, cwd: string, source: string): Promise<{ conflicts: string[] }> {
-  const out = await svn.svn(run, ['merge', '--accept', 'postpone', source, '.'], cwd, svn.LONG_TIMEOUT_MS)
+export async function mergeInto(host: Host, cwd: string, source: string): Promise<{ conflicts: string[] }> {
+  const out = await svn.svn(host, ['merge', '--accept', 'postpone', source, '.'], cwd, svn.LONG_TIMEOUT_MS)
   return { conflicts: svn.parseUpdateConflicts(out).filter((p) => !/^(?:--- |Summary)/.test(p)) }
 }
 

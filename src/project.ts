@@ -1,10 +1,10 @@
 // Project scoping for multi-project repositories: ^/trunk/<project>, ^/branches/<project>/<name>
 // (new layout) and ^/branches/<project>-<name> (legacy flat layout). Pure parts are exported for
 // tests; the async helpers do the svn calls.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import * as nodePath from 'node:path'
+import type { PlatformPath } from 'node:path'
 import * as svn from './svn'
+import type { Host } from './host'
 import type { SvnFile } from './protocol'
 
 export type ProjectLoc = {
@@ -93,16 +93,16 @@ export type ProjectConfig = {
   /** Folder whose children are this working copy's branches, e.g. "^/branches/clinicsys". */
   branchesPath?: string
 }
-export const CONFIG_FILES = ['.orca-svn.json', join('.svn', 'orca-svn.json')]
+export const CONFIG_FILES = [['.orca-svn.json'], ['.svn', 'orca-svn.json']]
 
-export function readConfig(dirs: readonly (string | undefined)[]): ProjectConfig {
+export async function readConfig(host: Host, dirs: readonly (string | undefined)[]): Promise<ProjectConfig> {
   for (const dir of dirs) {
     if (!dir) continue
     for (const f of CONFIG_FILES) {
-      const file = join(dir, f)
-      if (!existsSync(file)) continue
+      const text = await host.readText(host.path.join(dir, ...f))
+      if (text == null) continue
       try {
-        const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+        const raw = JSON.parse(text) as Record<string, unknown>
         const p = typeof raw.branchesPath === 'string' ? normalizeRepoPath(raw.branchesPath) : null
         return p ? { branchesPath: p } : {}
       } catch {
@@ -121,9 +121,9 @@ export function normalizeRepoPath(p: string): string | null {
 }
 
 /** Children of ^/trunk (or <prefix>/trunk): the repository's projects. */
-export async function knownProjects(run: svn.SvnRunner, cwd: string, rootUrl: string, prefix = ''): Promise<string[]> {
+export async function knownProjects(host: Host, cwd: string, rootUrl: string, prefix = ''): Promise<string[]> {
   try {
-    return (await svn.list(run, cwd, rootUrl.replace(/\/+$/, '') + `${prefix}/trunk`)).filter((e) => e.kind === 'dir').map((e) => e.name)
+    return (await svn.list(host, cwd, rootUrl.replace(/\/+$/, '') + `${prefix}/trunk`)).filter((e) => e.kind === 'dir').map((e) => e.name)
   } catch {
     return []
   }
@@ -138,7 +138,7 @@ export type Scope = {
 
 /** The project the working copy is on and its branches; null for single-project layouts. */
 export async function projectScope(
-  run: svn.SvnRunner,
+  host: Host,
   cwd: string,
   rootUrl: string,
   relativeUrl: string,
@@ -146,11 +146,11 @@ export async function projectScope(
 ): Promise<Scope | null> {
   const guess = detectProject(relativeUrl)
   if (!guess) return null
-  const known = await knownProjects(run, cwd, rootUrl, guess.prefix)
+  const known = await knownProjects(host, cwd, rootUrl, guess.prefix)
   const loc = detectProject(relativeUrl, known)
   if (!loc?.project) return null
   const urlOf = (p: string) => rootUrl.replace(/\/+$/, '') + p
-  const ls = (p: string) => svn.list(run, cwd, urlOf(p)).catch(() => [] as svn.ListEntry[])
+  const ls = (p: string) => svn.list(host, cwd, urlOf(p)).catch(() => [] as svn.ListEntry[])
   let branches: BranchRef[]
   if (config.branchesPath) {
     branches = (await ls(config.branchesPath))
@@ -217,9 +217,9 @@ export function checkProject(project: string, target: string, origin: string | n
 }
 
 /** Where a line was first copied from (svn log --stop-on-copy -v, oldest entry). */
-export async function copySource(run: svn.SvnRunner, cwd: string, rootUrl: string, path: string): Promise<string | null> {
+export async function copySource(host: Host, cwd: string, rootUrl: string, path: string): Promise<string | null> {
   try {
-    const [first] = await svn.log(run, cwd, rootUrl.replace(/\/+$/, '') + path, { limit: 1, verbose: true, stopOnCopy: true, oldestFirst: true })
+    const [first] = await svn.log(host, cwd, rootUrl.replace(/\/+$/, '') + path, { limit: 1, verbose: true, stopOnCopy: true, oldestFirst: true })
     for (const p of first?.paths ?? []) {
       if (!p.copyFromPath) continue
       if (path === p.path || path.startsWith(p.path + '/')) return p.copyFromPath + path.slice(p.path.length)
@@ -245,7 +245,7 @@ export function newBranchPath(loc: { prefix: string; project: string }, name: st
 
 /** `svn copy --parents ^/trunk/<project> ^/branches/<project>/<name>`; returns the new revision. */
 export async function createBranch(
-  run: svn.SvnRunner,
+  host: Host,
   cwd: string,
   rootUrl: string,
   scope: Scope,
@@ -257,15 +257,9 @@ export async function createBranch(
   const path = base ? `${base.replace(/\/+$/, '')}/${checkBranchName(name)}` : newBranchPath(scope.loc, name)
   if (scope.branches.some((b) => b.path === path)) throw new svn.SvnError(`Branch ${path} already exists.`, 'other')
   const urlOf = (p: string) => rootUrl.replace(/\/+$/, '') + p
-  const dir = mkdtempSync(join(tmpdir(), 'orca-svn-'))
-  const msgFile = join(dir, 'message.txt')
-  try {
-    writeFileSync(msgFile, message?.trim() || `Create branch ${scope.loc.project}/${name.trim()} from ${scope.trunkPath}`, 'utf8')
-    const revision = await svn.copyUrl(run, cwd, urlOf(scope.trunkPath), urlOf(path), msgFile)
-    return { path, revision }
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
+  const text = message?.trim() || `Create branch ${scope.loc.project}/${name.trim()} from ${scope.trunkPath}`
+  const revision = await svn.copyUrl(host, cwd, urlOf(scope.trunkPath), urlOf(path), text)
+  return { path, revision }
 }
 
 // ---------- Task branches ----------
@@ -284,10 +278,15 @@ export function switchBlockers(files: readonly SvnFile[]): SvnFile[] {
  * A free folder next to the working copy for a checkout of `branch`: "<parent>/<wc folder>-<branch>",
  * then "-2", "-3"… when taken.
  */
-export function checkoutFolder(wcPath: string, branch: string, exists: (p: string) => boolean = existsSync): string {
-  const base = join(dirname(wcPath), `${basename(wcPath.replace(/[\/]+$/, ''))}-${branch}`)
-  if (!exists(base)) return base
-  for (let i = 2; i < 100; i++) if (!exists(`${base}-${i}`)) return `${base}-${i}`
+export async function checkoutFolder(
+  wcPath: string,
+  branch: string,
+  exists: (p: string) => boolean | Promise<boolean>,
+  p: PlatformPath = nodePath
+): Promise<string> {
+  const base = p.join(p.dirname(wcPath), `${p.basename(wcPath.replace(/[\/]+$/, ''))}-${branch}`)
+  if (!(await exists(base))) return base
+  for (let i = 2; i < 100; i++) if (!(await exists(`${base}-${i}`))) return `${base}-${i}`
   throw new svn.SvnError(`No free folder next to ${wcPath} for ${branch}.`, 'other')
 }
 

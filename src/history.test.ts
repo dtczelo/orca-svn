@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { copyOrigin, loadHistory, parseLayout, parseMergeinfo } from './history'
-import { defaultRunner, diffRevision, headRevision, diffDir, KEEP_DIFFS, parseLog, parseStatus, saveDiff } from './svn'
+import { localHost, diffRevision, headRevision, diffDir, KEEP_DIFFS, parseLog, parseStatus, saveDiff } from './svn'
 import { readdirSync } from 'node:fs'
 import { hasSvn } from './testRepo'
 
@@ -50,7 +50,7 @@ test('real repo: trunk, a branch, a tag and a merge', { skip: !hasSvn() }, async
   execFileSync('svn', ['-q', 'update'], { cwd: wc })
 
   const steps: { done: number; total: number }[] = []
-  const { graph, urls } = await loadHistory(defaultRunner, wc, (p) => steps.push(p))
+  const { graph, urls } = await loadHistory(localHost(), wc, (p) => steps.push(p))
   const last = steps[steps.length - 1]
   assert.ok(steps.length > 3 && last.total > 0 && last.done === last.total, JSON.stringify(steps))
   assert.ok(graph.standardLayout)
@@ -67,26 +67,26 @@ test('real repo: trunk, a branch, a tag and a merge', { skip: !hasSvn() }, async
   assert.equal(urls.get('b:feat'), `${url}/branches/feat/app`)
 
   // Diff of one revision runs without a shell, so URLs with % are fine.
-  const d = await diffRevision(defaultRunner, wc, `${url}/branches/feat/app`, 5)
+  const d = await diffRevision(localHost(), wc, `${url}/branches/feat/app`, 5)
   assert.ok(d.text.includes('+b') && !d.truncated, d.text)
-  assert.equal(await headRevision(defaultRunner, wc, `${url}/trunk/app`), 6)
+  assert.equal(await headRevision(localHost(), wc, `${url}/trunk/app`), 6)
 
   // Saved diffs live under .svn (svn ignores them), and only the newest KEEP_DIFFS stay.
   // Workspace = working-copy root: diffs go under .svn.
   const dir = diffDir(wc, wc)
-  const file = saveDiff(dir, 'r5-feat.svndiff', d.text)
+  const file = await saveDiff(localHost(), dir, 'r5-feat.svndiff', d.text)
   assert.ok(file.includes(join('.svn', 'orca-diffs')))
   assert.ok(!execFileSync('svn', ['status'], { cwd: wc }).toString().includes('orca-diffs'))
-  for (let i = 0; i < KEEP_DIFFS + 3; i++) saveDiff(dir, `r${100 + i}.svndiff`, 'x')
+  for (let i = 0; i < KEEP_DIFFS + 3; i++) await saveDiff(localHost(), dir, `r${100 + i}.svndiff`, 'x')
   assert.equal(readdirSync(join(wc, '.svn', 'orca-diffs')).length, KEEP_DIFFS)
-  assert.throws(() => saveDiff(dir, '../evil.svndiff', 'x'))
+  await assert.rejects(saveDiff(localHost(), dir, '../evil.svndiff', 'x'))
 
   // Workspace = a subfolder of the working copy: diffs go in <workspace>/.orca-svn-diffs, hidden from status.
   const sub = join(wc, 'sub')
   execFileSync('svn', ['-q', 'mkdir', sub])
   const local = diffDir(sub, wc)
   assert.equal(local, join(sub, '.orca-svn-diffs'))
-  saveDiff(local, 'r5.svndiff', 'x')
+  await saveDiff(localHost(), local, 'r5.svndiff', 'x')
   assert.ok(execFileSync('svn', ['status', '--xml'], { cwd: wc }).toString().includes('orca-svn-diffs'))
   assert.ok(!parseStatus(execFileSync('svn', ['status', '--xml', '.'], { cwd: sub }).toString(), sub).some((f) => f.path.includes('orca-svn-diffs')))
 })
@@ -98,5 +98,5 @@ test('loadHistory reports svn errors instead of an empty graph', async () => {
     if (args.includes('repos-root-url')) return { code: 0, stderr: '', stdout: 'https://svn.example/r\n' }
     return { code: 1, stdout: '', stderr: "svn: E215004: No more credentials or we tried too many times.\nAuthentication failed\n" }
   }
-  await assert.rejects(loadHistory(run, '/wc'), /login|credentials|Authentication/i)
+  await assert.rejects(loadHistory(localHost(run), '/wc'), /login|credentials|Authentication/i)
 })

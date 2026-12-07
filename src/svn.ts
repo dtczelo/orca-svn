@@ -1,119 +1,11 @@
-// Runs the svn CLI (no shell, always --non-interactive) and parses its XML output.
-import { execFile } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+// Runs the svn CLI through a Host (no shell, always --non-interactive) and parses its XML output.
+import * as nodePath from 'node:path'
+import type { PlatformPath } from 'node:path'
+import { SvnError, type Host, type IgnoreCheck } from './host'
 import type { FileStatus, SvnInfo, SvnFile } from './protocol'
 
-export type RunResult = { stdout: string; stderr: string; code: number }
-/** `onOutput` (optional) receives stdout/stderr text as it arrives, for long commands such as commit. */
-export type SvnRunner = (args: string[], cwd: string, timeoutMs: number, onOutput?: (text: string) => void) => Promise<RunResult>
-
-/** Thrown for every svn failure; `kind` drives the message the panel shows. */
-export class SvnError extends Error {
-  constructor(
-    message: string,
-    readonly kind: 'missing' | 'not-wc' | 'auth' | 'out-of-date' | 'conflict' | 'timeout' | 'hook' | 'other',
-    readonly detail = ''
-  ) {
-    super(message)
-  }
-}
-
-/** GUI apps on macOS/Linux get launchd's minimal PATH (no Homebrew/MacPorts), so `svn` from a
- *  terminal can be invisible to Orca. Fall back to the usual install locations. */
-const SVN_FALLBACKS = ['/opt/homebrew/bin/svn', '/usr/local/bin/svn', '/opt/local/bin/svn', '/usr/bin/svn']
-let svnBin: string | undefined
-function svnPath(): string {
-  if (svnBin) return svnBin
-  if (process.platform === 'win32') return (svnBin = 'svn')
-  const dirs = (process.env.PATH ?? '').split(':').filter(Boolean)
-  const onPath = dirs.map((d) => join(d, 'svn')).find((p) => existsSync(p))
-  return (svnBin = onPath ?? SVN_FALLBACKS.find((p) => existsSync(p)) ?? 'svn')
-}
-
-/**
- * The environment for svn: English messages (the output parsers and error mapping match English
- * text, and a localized svn such as SlikSVN on a French Windows prints "Révision 2 propagée.").
- * LC_ALL would override LC_MESSAGES, so it is dropped, its value kept for LC_CTYPE so file names
- * keep their encoding. Never LC_ALL=C: svn then refuses non-ASCII file names.
- */
-export function svnEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { ...env }
-  if (out.LC_ALL) {
-    if (!out.LC_CTYPE) out.LC_CTYPE = out.LC_ALL
-    delete out.LC_ALL
-  }
-  out.LC_MESSAGES = 'C'
-  return out
-}
-
-export const defaultRunner: SvnRunner = (args, cwd, timeoutMs, onOutput) =>
-  new Promise((done, fail) => {
-    const child = execFile(
-      svnPath(),
-      args,
-      { cwd, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: 'utf8', env: svnEnv() },
-      (err, stdout, stderr) => {
-        if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
-          fail(new SvnError('The svn command-line client was not found. Install it and make sure `svn` is on PATH (TortoiseSVN: enable "command line client tools").', 'missing'))
-          return
-        }
-        if (err && (err as { killed?: boolean }).killed) {
-          fail(new SvnError(`svn ${args[0]} timed out after ${Math.round(timeoutMs / 1000)} s.`, 'timeout'))
-          return
-        }
-        const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : 1) : 0
-        done({ stdout: String(stdout), stderr: String(stderr), code })
-      }
-    )
-    if (onOutput) {
-      child.stdout?.on('data', (d) => onOutput(String(d)))
-      child.stderr?.on('data', (d) => onOutput(String(d)))
-    }
-  })
-
-/** Returns the subset of `paths` (relative to `cwd`) that git ignores. Empty when git is missing,
- *  `cwd` is not inside a git repo, or nothing matches; never throws. */
-export type IgnoreCheck = (cwd: string, paths: readonly string[]) => Promise<Set<string>>
-
-function checkIgnore(gitArgs: string[], cwd: string, input: string): Promise<{ out: string; code: number }> {
-  return new Promise((done) => {
-    const child = execFile(
-      'git',
-      [...gitArgs, 'check-ignore', '--no-index', '-z', '--stdin'],
-      { cwd, timeout: 15_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true, encoding: 'utf8' },
-      (err, stdout) => {
-        const c = err ? (err as { code?: unknown }).code : 0
-        done({ out: String(stdout ?? ''), code: typeof c === 'number' ? c : -1 })
-      }
-    )
-    child.stdin?.on('error', () => {})
-    child.stdin?.end(input)
-  })
-}
-
-/** Uses the enclosing git repo when there is one; otherwise a throwaway git dir with `cwd` as the
- *  work tree, so a .gitignore in a plain SVN checkout still counts. */
-export const gitIgnored: IgnoreCheck = async (cwd, paths) => {
-  if (!paths.length) return new Set()
-  const input = paths.join('\0') + '\0'
-  let r = await checkIgnore([], cwd, input)
-  if (r.code !== 0 && r.code !== 1) {
-    const dir = mkdtempSync(join(tmpdir(), 'orca-svn-git-'))
-    try {
-      const init = await new Promise<boolean>((ok) =>
-        execFile('git', ['init', '-q', '--bare', dir], { windowsHide: true, timeout: 15_000 }, (e) => ok(!e))
-      )
-      if (!init) return new Set()
-      r = await checkIgnore([`--git-dir=${dir}`, `--work-tree=${cwd}`], cwd, input)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  }
-  if (r.code !== 0) return new Set()
-  return new Set(r.out.split('\0').filter(Boolean).map((p) => p.replace(/\\/g, '/')))
-}
+export { SvnError, type Host, type IgnoreCheck, type RunResult, type SvnRunner } from './host'
+export { defaultRunner, gitIgnored, localHost, svnEnv } from './localHost'
 
 /** Maps svn's stderr to a friendly error. */
 export function mapError(stderr: string): SvnError {
@@ -141,8 +33,22 @@ export function mapError(stderr: string): SvnError {
 export const DEFAULT_TIMEOUT_MS = 30_000
 export const LONG_TIMEOUT_MS = 10 * 60_000
 
-export async function svn(run: SvnRunner, args: string[], cwd: string, timeoutMs = DEFAULT_TIMEOUT_MS, onOutput?: (text: string) => void): Promise<string> {
-  const r = await run(['--non-interactive', ...args], cwd, timeoutMs, onOutput)
+export async function svn(host: Host, args: string[], cwd: string, timeoutMs = DEFAULT_TIMEOUT_MS, onOutput?: (text: string) => void): Promise<string> {
+  const r = await host.run(['--non-interactive', ...args], cwd, timeoutMs, onOutput)
+  if (r.code !== 0) throw mapError(r.stderr || r.stdout)
+  return r.stdout
+}
+
+/** Like `svn`, with `text` in a temporary file whose path `args` receives (svn's `-F`). */
+export async function svnWithText(
+  host: Host,
+  text: string,
+  args: (file: string) => string[],
+  cwd: string,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  onOutput?: (text: string) => void
+): Promise<string> {
+  const r = await host.runWithText(text, (file) => ['--non-interactive', ...args(file)], cwd, timeoutMs, onOutput)
   if (r.code !== 0) throw mapError(r.stderr || r.stdout)
   return r.stdout
 }
@@ -192,8 +98,9 @@ const STATUS_MAP: Record<string, FileStatus | undefined> = {
   obstructed: 'missing'
 }
 
-/** `svn status --xml` → changed files with paths relative to `base` (forward slashes). */
-export function parseStatus(xml: string, base: string): SvnFile[] {
+/** `svn status --xml` → changed files with paths relative to `base` (forward slashes). `p` is the
+ *  working copy machine's path rules. */
+export function parseStatus(xml: string, base: string, p: PlatformPath = nodePath): SvnFile[] {
   const files: SvnFile[] = []
   const re = /<entry\b([^>]*)>([\s\S]*?)<\/entry>/g
   let m: RegExpExecArray | null
@@ -207,10 +114,9 @@ export function parseStatus(xml: string, base: string): SvnFile[] {
     let status: FileStatus | undefined = tree || props === 'conflicted' ? 'conflicted' : STATUS_MAP[item]
     if (!status && props === 'modified') status = 'modified'
     if (!status) continue
-    const rel = isAbsolute(path) ? relative(base, path) : path
-    const p = rel.replace(/\\/g, '/')
-    if (p === LOCAL_DIFF_DIR || p.startsWith(LOCAL_DIFF_DIR + '/')) continue // the plugin's own diff files
-    files.push({ path: p, status })
+    const rel = (p.isAbsolute(path) ? p.relative(base, path) : path).replace(/\\/g, '/')
+    if (rel === LOCAL_DIFF_DIR || rel.startsWith(LOCAL_DIFF_DIR + '/')) continue // the plugin's own diff files
+    files.push({ path: rel, status })
   }
   return files
 }
@@ -232,34 +138,34 @@ export function parseUpdateConflicts(out: string): string[] {
 
 // ---------- Safety ----------
 
-/** Resolves `rel` under `root`; throws when it escapes the working copy. */
-export function resolveInside(root: string, rel: string): string {
+/** Resolves `rel` under `root` with the path rules `p`; throws when it escapes the working copy. */
+export function resolveInside(root: string, rel: string, p: PlatformPath = nodePath): string {
   if (typeof rel !== 'string' || !rel.trim()) throw new SvnError('Empty path.', 'other')
-  const abs = resolve(root, rel)
-  const r = relative(resolve(root), abs)
-  if (r.startsWith('..') || isAbsolute(r)) throw new SvnError(`Refusing a path outside the working copy: ${rel}`, 'other')
+  const abs = p.resolve(root, rel)
+  const r = p.relative(p.resolve(root), abs)
+  if (r.startsWith('..') || p.isAbsolute(r)) throw new SvnError(`Refusing a path outside the working copy: ${rel}`, 'other')
   return abs
 }
 
-function safeFiles(root: string, files: readonly string[]): string[] {
+function safeFiles(host: Host, root: string, files: readonly string[]): string[] {
   if (!files.length) throw new SvnError('No files selected.', 'other')
-  return files.map((f) => resolveInside(root, f))
+  return files.map((f) => resolveInside(root, f, host.path))
 }
 
 // ---------- Operations (cwd = working copy path) ----------
 
-export async function info(run: SvnRunner, cwd: string): Promise<SvnInfo> {
-  return parseInfo(await svn(run, ['info', '--xml', '.'], cwd))
+export async function info(host: Host, cwd: string): Promise<SvnInfo> {
+  return parseInfo(await svn(host, ['info', '--xml', '.'], cwd))
 }
 
 /** Changed files; those .gitignore matches are flagged `ignored`. */
 export async function status(
-  run: SvnRunner,
+  host: Host,
   cwd: string,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  ignored: IgnoreCheck = gitIgnored
+  ignored: IgnoreCheck = host.gitIgnored
 ): Promise<SvnFile[]> {
-  const files = parseStatus(await svn(run, ['status', '--xml', '.'], cwd, timeoutMs), cwd)
+  const files = parseStatus(await svn(host, ['status', '--xml', '.'], cwd, timeoutMs), cwd, host.path)
   const hit = await ignored(cwd, files.map((f) => f.path))
   return hit.size ? files.map((f) => (hit.has(f.path) ? { ...f, ignored: true } : f)) : files
 }
@@ -270,65 +176,57 @@ async function refuseIgnored(cwd: string, files: readonly string[], ignored: Ign
   if (hit.size) throw new SvnError(`Refusing to add files ignored by .gitignore: ${[...hit].join(', ')}`, 'other')
 }
 
-export async function update(run: SvnRunner, cwd: string): Promise<{ revision: number | null; conflicts: string[] }> {
-  const out = await svn(run, ['update', '.'], cwd, LONG_TIMEOUT_MS)
+export async function update(host: Host, cwd: string): Promise<{ revision: number | null; conflicts: string[] }> {
+  const out = await svn(host, ['update', '.'], cwd, LONG_TIMEOUT_MS)
   return { revision: parseRevision(out), conflicts: parseUpdateConflicts(out) }
 }
 
-export async function add(run: SvnRunner, cwd: string, files: readonly string[], ignored: IgnoreCheck = gitIgnored): Promise<void> {
-  const abs = safeFiles(cwd, files)
+export async function add(host: Host, cwd: string, files: readonly string[], ignored: IgnoreCheck = host.gitIgnored): Promise<void> {
+  const abs = safeFiles(host, cwd, files)
   await refuseIgnored(cwd, files, ignored)
-  void abs
-  await svn(run, ['add', '--parents', '--', ...safeFiles(cwd, files)], cwd)
+  await svn(host, ['add', '--parents', '--', ...abs], cwd)
 }
 
-export async function revert(run: SvnRunner, cwd: string, files: readonly string[]): Promise<void> {
-  await svn(run, ['revert', '--', ...safeFiles(cwd, files)], cwd)
+export async function revert(host: Host, cwd: string, files: readonly string[]): Promise<void> {
+  await svn(host, ['revert', '--', ...safeFiles(host, cwd, files)], cwd)
 }
 
 /** Schedules missing (`!`) files for deletion; the files stay gone locally. */
-export async function markDeleted(run: SvnRunner, cwd: string, files: readonly string[]): Promise<void> {
-  await svn(run, ['delete', '--keep-local', '--', ...safeFiles(cwd, files)], cwd)
+export async function markDeleted(host: Host, cwd: string, files: readonly string[]): Promise<void> {
+  await svn(host, ['delete', '--keep-local', '--', ...safeFiles(host, cwd, files)], cwd)
 }
 
-export async function resolveConflict(run: SvnRunner, cwd: string, files: readonly string[]): Promise<void> {
-  await svn(run, ['resolve', '--accept', 'working', '--', ...safeFiles(cwd, files)], cwd)
+export async function resolveConflict(host: Host, cwd: string, files: readonly string[]): Promise<void> {
+  await svn(host, ['resolve', '--accept', 'working', '--', ...safeFiles(host, cwd, files)], cwd)
 }
 
 /** Commits exactly `files`; unversioned ones in `toAdd` are added and missing ones in `toDelete`
  *  scheduled for deletion first, so all go in one commit. `onOutput` streams what svn (or a hook)
  *  prints while the commit runs. Returns the new revision. */
 export async function commit(
-  run: SvnRunner,
+  host: Host,
   cwd: string,
   files: readonly string[],
   message: string,
   toAdd: readonly string[] = [],
-  ignored: IgnoreCheck = gitIgnored,
+  ignored: IgnoreCheck = host.gitIgnored,
   toDelete: readonly string[] = [],
   onOutput?: (text: string) => void
 ): Promise<number | null> {
   if (!message.trim()) throw new SvnError('Enter a commit message.', 'other')
-  const paths = safeFiles(cwd, files)
-  if (toAdd.length) await add(run, cwd, toAdd, ignored)
-  if (toDelete.length) await markDeleted(run, cwd, toDelete)
-  const dir = mkdtempSync(join(tmpdir(), 'orca-svn-'))
-  const msgFile = join(dir, 'message.txt')
+  const paths = safeFiles(host, cwd, files)
+  if (toAdd.length) await add(host, cwd, toAdd, ignored)
+  if (toDelete.length) await markDeleted(host, cwd, toDelete)
+  const args = (msgFile: string) => ['commit', '-F', msgFile, '--encoding', 'utf-8', '--', ...paths]
   try {
-    writeFileSync(msgFile, message, 'utf8')
-    const args = ['commit', '-F', msgFile, '--encoding', 'utf-8', '--', ...paths]
-    try {
-      return parseRevision(await svn(run, args, cwd, LONG_TIMEOUT_MS, onOutput))
-    } catch (err) {
-      // A missing folder whose child was committed earlier keeps its older base revision, so
-      // deleting it is "out of date". Bring just those entries (now scheduled for deletion, so
-      // nothing comes back on disk) up to date and try once more.
-      if (!(err instanceof SvnError) || err.kind !== 'out-of-date' || !toDelete.length) throw err
-      await svn(run, ['update', '--depth', 'empty', '--', ...safeFiles(cwd, toDelete)], cwd, LONG_TIMEOUT_MS)
-      return parseRevision(await svn(run, args, cwd, LONG_TIMEOUT_MS, onOutput))
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
+    return parseRevision(await svnWithText(host, message, args, cwd, LONG_TIMEOUT_MS, onOutput))
+  } catch (err) {
+    // A missing folder whose child was committed earlier keeps its older base revision, so
+    // deleting it is "out of date". Bring just those entries (now scheduled for deletion, so
+    // nothing comes back on disk) up to date and try once more.
+    if (!(err instanceof SvnError) || err.kind !== 'out-of-date' || !toDelete.length) throw err
+    await svn(host, ['update', '--depth', 'empty', '--', ...safeFiles(host, cwd, toDelete)], cwd, LONG_TIMEOUT_MS)
+    return parseRevision(await svnWithText(host, message, args, cwd, LONG_TIMEOUT_MS, onOutput))
   }
 }
 
@@ -387,121 +285,111 @@ export function parseList(xml: string): ListEntry[] {
   return out
 }
 
-export async function reposRoot(run: SvnRunner, cwd: string): Promise<string> {
-  return (await svn(run, ['info', '--show-item', 'repos-root-url', '.'], cwd)).trim()
+export async function reposRoot(host: Host, cwd: string): Promise<string> {
+  return (await svn(host, ['info', '--show-item', 'repos-root-url', '.'], cwd)).trim()
 }
 
-export async function log(run: SvnRunner, cwd: string, url: string, opts: { limit: number; verbose?: boolean; stopOnCopy?: boolean; revision?: number; olderThan?: number; oldestFirst?: boolean }): Promise<LogEntry[]> {
+export async function log(host: Host, cwd: string, url: string, opts: { limit: number; verbose?: boolean; stopOnCopy?: boolean; revision?: number; olderThan?: number; oldestFirst?: boolean }): Promise<LogEntry[]> {
   const args = ['log', '--xml', '-l', String(opts.limit)]
   if (opts.verbose) args.push('-v')
   if (opts.stopOnCopy) args.push('--stop-on-copy')
   if (opts.revision != null) args.push('-r', String(opts.revision))
   else if (opts.olderThan != null) args.push('-r', `${opts.olderThan - 1}:1`)
   else if (opts.oldestFirst) args.push('-r', '1:HEAD')
-  return parseLog(await svn(run, [...args, url], cwd, LONG_TIMEOUT_MS))
+  return parseLog(await svn(host, [...args, url], cwd, LONG_TIMEOUT_MS))
 }
 
-export async function list(run: SvnRunner, cwd: string, url: string): Promise<ListEntry[]> {
-  return parseList(await svn(run, ['ls', '--xml', url], cwd))
+export async function list(host: Host, cwd: string, url: string): Promise<ListEntry[]> {
+  return parseList(await svn(host, ['ls', '--xml', url], cwd))
 }
 
-export async function propget(run: SvnRunner, cwd: string, name: string, url: string): Promise<string> {
-  const r = await run(['--non-interactive', 'propget', name, url], cwd, DEFAULT_TIMEOUT_MS)
+export async function propget(host: Host, cwd: string, name: string, url: string): Promise<string> {
+  const r = await host.run(['--non-interactive', 'propget', name, url], cwd, DEFAULT_TIMEOUT_MS)
   return r.code === 0 ? r.stdout : ''
 }
 
 /** Last revision that changed `url` on the server (HEAD); contacts the server. */
-export async function headRevision(run: SvnRunner, cwd: string, url: string): Promise<number | null> {
-  const n = Number((await svn(run, ['info', '--show-item', 'last-changed-revision', '-r', 'HEAD', url], cwd)).trim())
+export async function headRevision(host: Host, cwd: string, url: string): Promise<number | null> {
+  const n = Number((await svn(host, ['info', '--show-item', 'last-changed-revision', '-r', 'HEAD', url], cwd)).trim())
   return Number.isFinite(n) && n > 0 ? n : null
 }
 
 export const MAX_DIFF_BYTES = 400_000
 
 /** `svn diff -c REV url`, cut at MAX_DIFF_BYTES. Runs without a shell, so any URL is safe. */
-export async function diffRevision(run: SvnRunner, cwd: string, url: string, revision: number, maxBytes = MAX_DIFF_BYTES): Promise<{ text: string; truncated: boolean }> {
-  const out = await svn(run, ['diff', '-c', String(revision), url], cwd, LONG_TIMEOUT_MS)
+export async function diffRevision(host: Host, cwd: string, url: string, revision: number, maxBytes = MAX_DIFF_BYTES): Promise<{ text: string; truncated: boolean }> {
+  const out = await svn(host, ['diff', '-c', String(revision), url], cwd, LONG_TIMEOUT_MS)
   return out.length > maxBytes ? { text: out.slice(0, maxBytes), truncated: true } : { text: out, truncated: false }
 }
 
 /** `svn diff` of one working-copy file, cut at `maxBytes`. */
-export async function diffWorking(run: SvnRunner, cwd: string, file: string, maxBytes = MAX_DIFF_BYTES): Promise<{ text: string; truncated: boolean }> {
-  const out = await svn(run, ['diff', '--', resolveInside(cwd, file)], cwd, LONG_TIMEOUT_MS)
+export async function diffWorking(host: Host, cwd: string, file: string, maxBytes = MAX_DIFF_BYTES): Promise<{ text: string; truncated: boolean }> {
+  const out = await svn(host, ['diff', '--', resolveInside(cwd, file, host.path)], cwd, LONG_TIMEOUT_MS)
   return out.length > maxBytes ? { text: out.slice(0, maxBytes), truncated: true } : { text: out, truncated: false }
 }
 
-export async function switchTo(run: SvnRunner, cwd: string, url: string): Promise<number | null> {
-  return parseRevision(await svn(run, ['switch', url, '.'], cwd, LONG_TIMEOUT_MS))
+export async function switchTo(host: Host, cwd: string, url: string): Promise<number | null> {
+  return parseRevision(await svn(host, ['switch', url, '.'], cwd, LONG_TIMEOUT_MS))
 }
 
-/** Server-side `svn copy --parents FROM TO -F msgFile`; returns the new revision. */
-export async function copyUrl(run: SvnRunner, cwd: string, from: string, to: string, msgFile: string): Promise<number | null> {
-  return parseRevision(await svn(run, ['copy', '--parents', '-F', msgFile, '--encoding', 'utf-8', from, to], cwd, LONG_TIMEOUT_MS))
+/** Server-side `svn copy --parents FROM TO` with `message` as the log message; returns the new revision. */
+export async function copyUrl(host: Host, cwd: string, from: string, to: string, message: string): Promise<number | null> {
+  return parseRevision(await svnWithText(host, message, (f) => ['copy', '--parents', '-F', f, '--encoding', 'utf-8', from, to], cwd, LONG_TIMEOUT_MS))
 }
 
-/** Folder for diffs opened in editor tabs: inside .svn, so svn and the watcher ignore it. */
-export const DIFF_DIR = join('.svn', 'orca-diffs')
+/** Folder for diffs opened in editor tabs, relative to the working-copy root: inside .svn, so svn
+ *  and the watcher ignore it. */
+export const DIFF_DIR = '.svn/orca-diffs'
 /** Used when the workspace is a subfolder of the working copy (its .svn is outside the workspace). */
 export const LOCAL_DIFF_DIR = '.orca-svn-diffs'
 export const KEEP_DIFFS = 20
 
 /** Where diffs go: <workspace>/.svn/orca-diffs when the workspace is the working-copy root,
  *  otherwise <workspace>/.orca-svn-diffs (Orca only opens files inside the workspace). */
-export function diffDir(workspace: string, wcRoot: string): string {
-  return resolve(workspace) === resolve(wcRoot || workspace) ? join(workspace, DIFF_DIR) : join(workspace, LOCAL_DIFF_DIR)
+export function diffDir(workspace: string, wcRoot: string, p: PlatformPath = nodePath): string {
+  return p.resolve(workspace) === p.resolve(wcRoot || workspace) ? p.join(workspace, '.svn', 'orca-diffs') : p.join(workspace, LOCAL_DIFF_DIR)
 }
 
 /** Writes `text` to <dir>/<name>, keeps the newest KEEP_DIFFS, returns the path. */
-export function saveDiff(dir: string, name: string, text: string): string {
+export async function saveDiff(host: Host, dir: string, name: string, text: string): Promise<string> {
   if (!/^[\w.-]+\.svndiff$/.test(name) || name.startsWith('.')) throw new SvnError(`Bad diff file name: ${name}`, 'other')
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, name)
-  writeFileSync(file, text, 'utf8')
-  const old = readdirSync(dir)
-    .filter((f) => f.endsWith('.diff') || f.endsWith('.svndiff'))
-    .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs }))
-    .sort((x, y) => y.t - x.t)
-    .slice(KEEP_DIFFS)
-  for (const o of old) rmSync(join(dir, o.f), { force: true })
+  const file = host.path.join(dir, name)
+  await host.writeText(file, text)
+  await host.pruneNewest(dir, ['.diff', '.svndiff'], KEEP_DIFFS)
   return file
 }
 
 // ---------- Ignore ----------
 
 /** Adds each file's name to its folder's svn:ignore (the folder must be versioned). Returns the patterns added. */
-export async function ignoreSvn(run: SvnRunner, cwd: string, files: readonly string[]): Promise<string[]> {
+export async function ignoreSvn(host: Host, cwd: string, files: readonly string[]): Promise<string[]> {
+  const p = host.path
   const byDir = new Map<string, Set<string>>()
-  for (const abs of safeFiles(cwd, files)) {
-    const dir = dirname(abs)
+  for (const abs of safeFiles(host, cwd, files)) {
+    const dir = p.dirname(abs)
     const name = abs.slice(dir.length + 1)
     byDir.set(dir, (byDir.get(dir) ?? new Set()).add(name))
   }
   const added: string[] = []
   for (const [dir, names] of byDir) {
-    const r = await run(['--non-interactive', 'propget', 'svn:ignore', dir], cwd, DEFAULT_TIMEOUT_MS)
+    const r = await host.run(['--non-interactive', 'propget', 'svn:ignore', dir], cwd, DEFAULT_TIMEOUT_MS)
     const have = (r.code === 0 ? r.stdout : '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
     const fresh = [...names].filter((n) => !have.includes(n))
     if (!fresh.length) continue
-    const tmp = mkdtempSync(join(tmpdir(), 'orca-svn-ign-'))
-    try {
-      const file = join(tmp, 'ignore.txt')
-      writeFileSync(file, [...have, ...fresh].join('\n') + '\n', 'utf8')
-      await svn(run, ['propset', 'svn:ignore', '-F', file, dir], cwd)
-    } finally {
-      rmSync(tmp, { recursive: true, force: true })
-    }
-    for (const n of fresh) added.push(relative(cwd, join(dir, n)).replace(/\\/g, '/'))
+    await svnWithText(host, [...have, ...fresh].join('\n') + '\n', (f) => ['propset', 'svn:ignore', '-F', f, dir], cwd)
+    for (const n of fresh) added.push(p.relative(cwd, p.join(dir, n)).replace(/\\/g, '/'))
   }
   return added
 }
 
 /** Appends "/path" lines to <cwd>/.gitignore, skipping ones already there. Returns the lines added. */
-export function ignoreGit(cwd: string, files: readonly string[]): string[] {
-  const lines = safeFiles(cwd, files).map((abs) => '/' + relative(cwd, abs).replace(/\\/g, '/'))
-  const file = join(cwd, '.gitignore')
-  const text = existsSync(file) ? readFileSync(file, 'utf8') : ''
+export async function ignoreGit(host: Host, cwd: string, files: readonly string[]): Promise<string[]> {
+  const p = host.path
+  const lines = safeFiles(host, cwd, files).map((abs) => '/' + p.relative(cwd, abs).replace(/\\/g, '/'))
+  const file = p.join(cwd, '.gitignore')
+  const text = (await host.readText(file)) ?? ''
   const have = new Set(text.split(/\r?\n/).map((s) => s.trim()))
   const fresh = [...new Set(lines)].filter((l) => !have.has(l) && !have.has(l.slice(1)))
-  if (fresh.length) appendFileSync(file, (text && !text.endsWith('\n') ? '\n' : '') + fresh.join('\n') + '\n', 'utf8')
+  if (fresh.length) await host.appendText(file, (text && !text.endsWith('\n') ? '\n' : '') + fresh.join('\n') + '\n')
   return fresh
 }

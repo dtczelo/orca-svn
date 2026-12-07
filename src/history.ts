@@ -1,6 +1,7 @@
 // Builds the revision tree for the History panel from `svn ls` / `svn log` / `svn:mergeinfo`.
 // The pure parts (layout, graph) are exported for tests; `loadHistory` does the svn calls.
 import * as svn from './svn'
+import type { Host } from './host'
 import { detectProject, projectScope, type ProjectConfig, type Scope } from './project'
 import type { HistoryGraph, HistoryLane, HistoryMerge, HistoryRev, HistoryTag } from './protocol'
 
@@ -44,13 +45,13 @@ export type GraphInput = Parameters<typeof buildGraph>[0]
 const withMore = (input: GraphInput): HistoryGraph => ({ ...buildGraph(input), hasMore: input.lanes.some((l) => l.more) })
 
 /** Appends the next page of older revisions to every lane that may have more. */
-export async function loadMore(run: svn.SvnRunner, cwd: string, input: GraphInput, urls: LaneUrls): Promise<HistoryGraph> {
+export async function loadMore(host: Host, cwd: string, input: GraphInput, urls: LaneUrls): Promise<HistoryGraph> {
   await Promise.all(
     input.lanes.map(async (l) => {
       const url = urls.get(l.id)
       const oldest = l.entries[l.entries.length - 1]
       if (!l.more || !url || !oldest || oldest.revision <= 1) return void (l.more = false)
-      const page = await svn.log(run, cwd, url, { limit: LIMITS.revisionsPerLane, verbose: true, stopOnCopy: true, olderThan: oldest.revision })
+      const page = await svn.log(host, cwd, url, { limit: LIMITS.revisionsPerLane, verbose: true, stopOnCopy: true, olderThan: oldest.revision })
       l.entries.push(...page)
       l.more = page.length === LIMITS.revisionsPerLane
     })
@@ -147,16 +148,16 @@ type TagInput = { name: string; path: string; entries: svn.LogEntry[] }
  * branches, then tags and merges. Each finished stage is passed to `partial`.
  */
 export async function loadHistory(
-  run: svn.SvnRunner,
+  host: Host,
   cwd: string,
   progress: Progress = () => {},
   partial: Partial = () => {},
   config: ProjectConfig = {}
 ): Promise<{ graph: HistoryGraph; urls: LaneUrls; input: GraphInput }> {
   progress({ step: 'Reading working copy…', done: 0, total: 0 })
-  const [info, root] = await Promise.all([svn.info(run, cwd), svn.reposRoot(run, cwd)])
-  const scope = await projectScope(run, cwd, root, info.relativeUrl, config)
-  if (scope) return loadProjectHistory(run, cwd, root, info.relativeUrl.replace(/^\^/, '') || '/', scope, progress, partial)
+  const [info, root] = await Promise.all([svn.info(host, cwd), svn.reposRoot(host, cwd)])
+  const scope = await projectScope(host, cwd, root, info.relativeUrl, config)
+  if (scope) return loadProjectHistory(host, cwd, root, info.relativeUrl.replace(/^\^/, '') || '/', scope, progress, partial)
   const layout = parseLayout(info.relativeUrl)
   const current = info.relativeUrl.replace(/^\^/, '') || '/'
   const urlOf = (path: string) => root.replace(/\/+$/, '') + path
@@ -168,8 +169,8 @@ export async function loadHistory(
   const laneLog = async (id: string, name: string, kind: 'trunk' | 'branch', path: string, withFirst = false): Promise<LaneInput | null> => {
     try {
       const [entries, firstPage] = await Promise.all([
-        svn.log(run, cwd, urlOf(path), opts),
-        withFirst ? svn.log(run, cwd, urlOf(path), { limit: 1, verbose: true, stopOnCopy: true, oldestFirst: true }).catch(() => []) : Promise.resolve([])
+        svn.log(host, cwd, urlOf(path), opts),
+        withFirst ? svn.log(host, cwd, urlOf(path), { limit: 1, verbose: true, stopOnCopy: true, oldestFirst: true }).catch(() => []) : Promise.resolve([])
       ])
       urls.set(id, urlOf(path))
       const more = entries.length === LIMITS.revisionsPerLane
@@ -191,7 +192,7 @@ export async function loadHistory(
   /** Children of /branches or /tags, newest first. */
   const children = async (dir: 'branches' | 'tags') => {
     try {
-      return (await svn.list(run, cwd, urlOf(`${layout.prefix}/${dir}`)))
+      return (await svn.list(host, cwd, urlOf(`${layout.prefix}/${dir}`)))
         .filter((e) => e.kind === 'dir')
         .sort((a, b) => (b.revision ?? 0) - (a.revision ?? 0))
     } catch {
@@ -208,7 +209,7 @@ export async function loadHistory(
 
   // Everything that does not depend on another answer starts at once.
   const listing = Promise.all([children('branches'), children('tags')])
-  const merges = svn.propget(run, cwd, 'svn:mergeinfo', urlOf(current)).catch(() => '')
+  const merges = svn.propget(host, cwd, 'svn:mergeinfo', urlOf(current)).catch(() => '')
 
   // Stage 1: the current line and trunk. A project branch copied from a trunk subfolder
   // (/trunk/hris → /branches/x) makes trunk that subfolder, not all of /trunk.
@@ -237,7 +238,7 @@ export async function loadHistory(
       tagDirs.slice(0, LIMITS.tags).map(async (t): Promise<TagInput | null> => {
         const path = `${layout.prefix}/tags/${t.name}${layout.suffix}`
         try {
-          return { name: t.name, path, entries: await svn.log(run, cwd, urlOf(path), { limit: 1, verbose: true, stopOnCopy: true }) }
+          return { name: t.name, path, entries: await svn.log(host, cwd, urlOf(path), { limit: 1, verbose: true, stopOnCopy: true }) }
         } catch {
           return null
         }
@@ -251,7 +252,7 @@ export async function loadHistory(
 /** History scoped to one project of a multi-project repository: its trunk folder, its branches
  *  (new and legacy layouts, or the configured branchesPath) and its tags. */
 async function loadProjectHistory(
-  run: svn.SvnRunner,
+  host: Host,
   cwd: string,
   root: string,
   current: string,
@@ -267,8 +268,8 @@ async function loadProjectHistory(
   const laneLog = async (id: string, name: string, kind: 'trunk' | 'branch', path: string, withFirst = false): Promise<LaneInput | null> => {
     try {
       const [entries, firstPage] = await Promise.all([
-        svn.log(run, cwd, urlOf(path), opts),
-        withFirst ? svn.log(run, cwd, urlOf(path), { limit: 1, verbose: true, stopOnCopy: true, oldestFirst: true }).catch(() => []) : Promise.resolve([])
+        svn.log(host, cwd, urlOf(path), opts),
+        withFirst ? svn.log(host, cwd, urlOf(path), { limit: 1, verbose: true, stopOnCopy: true, oldestFirst: true }).catch(() => []) : Promise.resolve([])
       ])
       urls.set(id, urlOf(path))
       const more = entries.length === LIMITS.revisionsPerLane
@@ -288,10 +289,10 @@ async function loadProjectHistory(
     const o = l ? laneOrigin(l) : null
     return !o || detectProject(o.path, known)?.project === loc.project
   }
-  const merges = svn.propget(run, cwd, 'svn:mergeinfo', urlOf(current)).catch(() => '')
+  const merges = svn.propget(host, cwd, 'svn:mergeinfo', urlOf(current)).catch(() => '')
   const tagDirs = Promise.all([
-    svn.list(run, cwd, urlOf(`${loc.prefix}/tags`)).catch(() => [] as svn.ListEntry[]),
-    svn.list(run, cwd, urlOf(`${loc.prefix}/tags/${loc.project}`)).catch(() => [] as svn.ListEntry[])
+    svn.list(host, cwd, urlOf(`${loc.prefix}/tags`)).catch(() => [] as svn.ListEntry[]),
+    svn.list(host, cwd, urlOf(`${loc.prefix}/tags/${loc.project}`)).catch(() => [] as svn.ListEntry[])
   ])
 
   progress({ step: 'Reading trunk and this branch…', done: 0, total: 3 })
@@ -325,7 +326,7 @@ async function loadProjectHistory(
     await Promise.all(
       tagRefs.slice(0, LIMITS.tags).map(async (t): Promise<TagInput | null> => {
         try {
-          return { name: t.name, path: t.path, entries: await svn.log(run, cwd, urlOf(t.path), { limit: 1, verbose: true, stopOnCopy: true }) }
+          return { name: t.name, path: t.path, entries: await svn.log(host, cwd, urlOf(t.path), { limit: 1, verbose: true, stopOnCopy: true }) }
         } catch {
           return null
         }
