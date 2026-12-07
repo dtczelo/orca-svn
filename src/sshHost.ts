@@ -1,6 +1,6 @@
 // The Host for a working copy on another machine, reached with the system ssh client (src/ssh.ts).
-// One ssh connection per operation for now; every operation is a single script, so a multi-step
-// one (write a temp file, run svn, remove the file) is still one round trip.
+// Every operation is a single script, so a multi-step one (write a temp file, run svn, remove the
+// file) is one round trip; the worker's transport runs it on a persistent session (sshSession.ts).
 import { posix } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { SvnError, type FolderWatch, type Host, type IgnoreCheck, type RunResult } from './host'

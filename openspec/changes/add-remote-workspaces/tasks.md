@@ -25,11 +25,12 @@
 
 - [x] 4.1 Remote `.svndiff` + `editor.open` (relative path)
 - [x] 4.2 inotify watcher, polling fallback (network mounts); `workspace.changed` already refreshes
-- [ ] 4.3 `editor.save.before` hook for an immediate refresh on save (manifest `contributes.hooks`: needs a new approval)
+- [x] 4.3 `editor.save.before` hook for an immediate refresh on save (manifest `contributes.hooks`: needs a new approval)
 
 ## 5. P5 — Performance
 
-- [ ] 5.1 Batched `info + status + head`; persistent ssh session with queue and reconnect
+- [x] 5.1 Persistent ssh sessions (up to 3 per target) with queue and reconnect
+- [x] 5.2 Batched `info + status + head`: dropped, a warm round trip is ~7 ms; a refresh now takes about what `svn status` takes on the VM
 
 ## 6. P6 — Hardening and release
 

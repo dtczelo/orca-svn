@@ -21,11 +21,11 @@ P0 spike findings: `docs/spike-ssh.md`.
   test, read-only features (state, changes, behind, history, branches).
 - **P3 (done)** Remote write actions (update, add, revert, resolve, commit with its message in a
   private temp file, ignore, switch, task branches with the checkout run on the VM, merge requests).
-- **P4 (done, but the save hook)** Remote diffs in the SVN Diff editor (`editor.open` with a
-  workspace-relative path) and auto-refresh: inotifywait over a long ssh session, polling every
-  30 s without it or on network mounts, Orca's `workspace.changed`. The `editor.save.before` hook
-  waits for a new approval.
-- **P5** Persistent ssh session and batched state reads.
+- **P4 (done)** Remote diffs in the SVN Diff editor (`editor.open` with a workspace-relative
+  path) and auto-refresh: inotifywait over a long ssh session, polling every 30 s without it or
+  on network mounts, Orca's `workspace.changed`, and the `editor.save.before` hook.
+- **P5 (done)** Persistent ssh sessions (no ControlMaster on Win32-OpenSSH): a warm round trip
+  drops from ~300 ms to ~7 ms; batching the state reads is not worth it after that.
 - **P6** Hardening, README, release.
 
 ## Out of scope
@@ -48,6 +48,6 @@ P0 spike findings: `docs/spike-ssh.md`.
 - P2: new `src/ssh.ts`, `src/sshHost.ts`, `src/orcaCli.ts`; protocol: `needs-ssh-config` and
   `ssh-error` states, `host` tag, `svn.hostConfig.*` requests; panel SSH settings form. SSH
   settings live in the plugin's storage (`storage:own`, already granted). No manifest change.
-- Later: `contributes.hooks` for
-  `editor.save.before` (new approval).
+- P4: manifest `contributes.hooks`: `editor.save.before` (onError `pass`). No new capability.
+- P5: new `src/sshSession.ts`; the worker's default transport keeps persistent sessions.
 - Depends on the fixes `fix-checkout-command-quoting` and `fix-svn-message-language`.
