@@ -15,9 +15,13 @@ When the focused workspace's working copy is on another machine (a paired Orca r
 - **WHEN** the SSH target starts with "-" or contains spaces or control characters
 - **THEN** the plugin refuses it and never starts ssh with it
 
-#### Scenario: Read-only remote state
+#### Scenario: Working on a remote working copy
 - **WHEN** a remote workspace has SSH settings and its folder is a working copy
-- **THEN** the panel shows its changes, revision, the server revision and SVN History, marks the workspace "SSH · <target>" and read-only, and write actions answer that they are not available yet
+- **THEN** the panel shows its changes, revision, the server revision and SVN History, marks the workspace "SSH · <target>", and update, commit, revert, add, resolve, ignore, switch, task branches and merge requests run svn on that machine
+
+#### Scenario: New workspace for a remote task branch
+- **WHEN** the user picks "New workspace" for a task branch of a remote working copy
+- **THEN** the plugin checks the branch out on the remote machine next to the working copy (Orca refuses terminals there) and says which folder to add as a project
 
 #### Scenario: ssh fails
 - **WHEN** ssh exits 255 (login refused, unknown host key, unreachable host)

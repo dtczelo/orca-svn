@@ -19,8 +19,8 @@ P0 spike findings: `docs/spike-ssh.md` on branch `spike/ssh`.
 - **P2 (done)** `SshHost` over the system ssh client (one script on stdin per call, `BatchMode`, no
   shell on the desktop side), remote target configuration per workspace in the panel, connection
   test, read-only features (state, changes, behind, history, branches).
-- **P3** Remote write actions (update, add, revert, resolve, commit with heredoc message, ignore,
-  switch, task branches, merge requests).
+- **P3 (done)** Remote write actions (update, add, revert, resolve, commit with its message in a
+  private temp file, ignore, switch, task branches with the checkout run on the VM, merge requests).
 - **P4** Remote diffs in the SVN Diff editor (`editor.open` with a workspace-relative path) and
   auto-refresh (inotify, polling, Orca events).
 - **P5** Persistent ssh session and batched state reads.

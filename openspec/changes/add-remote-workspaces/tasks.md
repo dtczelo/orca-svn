@@ -16,8 +16,10 @@
 
 ## 3. P3 — Remote write actions
 
-- [ ] 3.1 update, add, revert, resolve, markDeleted, commit (streamed progress), ignore
-- [ ] 3.2 switch with guard, task branches (checkout over ssh), merge requests
+- [x] 3.1 update, add, revert, resolve, markDeleted, commit (streamed progress), ignore
+- [x] 3.2 switch with guard, task branches (checkout over ssh), merge requests
+- [x] 3.3 Panel: full changes view on remote workspaces; diff and log controls hidden until P4
+- [x] 3.4 Fix: the working-copy root is never git-ignored (git 2.7 + CRLF .gitignore)
 
 ## 4. P4 — Diffs and auto-refresh
 
