@@ -449,13 +449,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       const url = branchUrls.get(lane) ?? t.root.replace(/\/+$/, '') + r.path
       branchUrls.set(lane, url)
       const folder = project.checkoutFolder(ws.path, n.name)
+      // The branch exists now: an unsafe folder name only drops the paste-ready command.
+      let command: string
+      try {
+        command = project.checkoutCommand(url, folder)
+      } catch (err) {
+        command = `# ${errText(err)}`
+      }
       return {
         message: `Created ^${r.path}${r.revision != null ? ` at r${r.revision}` : ''} from ^${t.scope.trunkPath}.`,
         name: n.name,
         path: `^${r.path}`,
         lane,
         revision: r.revision,
-        checkout: { folder, command: project.checkoutCommand(url, folder) },
+        checkout: { folder, command },
         workspaceNote: WORKSPACE_NOTE
       }
     })
@@ -479,7 +486,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(ws.path))
     const url = laneUrl(lane)
     const folder = await svnInvalid(async () => project.checkoutFolder(ws.path, lane.slice(2)))
-    const command = project.checkoutCommand(url, folder)
+    const command = await svnInvalid(async () => project.checkoutCommand(url, folder))
     const { terminalId } = await orca.host.call('terminal.create', { workspaceId: ws.workspaceId, title: `svn checkout ${lane.slice(2)}`, command })
     return { terminalId, folder, command }
   })
