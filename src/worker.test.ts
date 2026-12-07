@@ -383,3 +383,28 @@ test('probeReport: a folder in "Path to svn" is named, not reported as "not a wo
   const smb = main.probeReport({ ...base, inotifywait: true, fs: 'smb2', svn: '/usr/bin/svn', svnVersion: '1.14.5', svnIsDir: false, wcRoot: '/srv/wc' }, '/srv/wc')
   assert.ok(smb.lines.some((l) => l.startsWith('Auto-refresh: every 30 s (network file system')), smb.lines.join(' | '))
 })
+
+test('worker: a save in a remote workspace refreshes it, and never holds the save', async () => {
+  const { wc } = tempRepo()
+  const path = shPath(wc)
+  const saved = { ...main.options }
+  main.options.sshTransport = loopback
+  main.options.saveRefreshMs = 10
+  try {
+    const worker = await mountWorker(main, { host: remoteHost(path, { 'targets.repo1': { target: 'vm' } }) })
+    await worker.request('svn.state')
+    const before = worker.posts.length
+    const decision = await worker.hooks.fire('editor.save.before', { workspaceId: `repo1::${path}`, path: 'a.txt', text: 'x' })
+    assert.equal(decision.kind, 'continue')
+    for (let i = 0; i < 200 && worker.posts.length === before; i++) await new Promise((r) => setTimeout(r, 25))
+    assert.equal(worker.posts.at(-1)?.event, 'svn.changed')
+    // A save elsewhere does nothing.
+    const n = worker.posts.length
+    await worker.hooks.fire('editor.save.before', { workspaceId: 'other::/x', path: 'b.txt', text: 'y' })
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(worker.posts.length, n)
+    await worker.deactivate()
+  } finally {
+    Object.assign(main.options, saved)
+  }
+})

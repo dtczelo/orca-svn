@@ -26,6 +26,8 @@ export const options: {
   watchDelayMs: number
   /** Refresh period of a remote workspace without inotify. */
   sshPollMs: number
+  /** Delay between an editor save in a remote workspace and its refresh (the save lands first). */
+  saveRefreshMs: number
   statusTimeoutMs: number
   commitWaitMs: number
 } = {
@@ -35,6 +37,7 @@ export const options: {
   sshAliases: readSshConfigHosts,
   watchDelayMs: 750,
   sshPollMs: POLL_MS,
+  saveRefreshMs: 1000,
   /** How long a commit may run before the panel shows it as waiting (on a hook, approval, network). */
   commitWaitMs: 4000,
   statusTimeoutMs: svn.DEFAULT_TIMEOUT_MS
@@ -769,6 +772,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.events.on('workspace.changed', () => void refresh())
+  // A save in a remote workspace refreshes it once written, without waiting for the next poll
+  // (network mounts, no inotifywait). The hook never holds the save back.
+  let afterSave: ReturnType<typeof setTimeout> | undefined
+  orca.hooks.on('editor.save.before', (event, next) => {
+    if (event.workspaceId) {
+      if (afterSave) clearTimeout(afterSave)
+      const id = event.workspaceId
+      afterSave = setTimeout(() => {
+        afterSave = undefined
+        void (async () => {
+          const ws = await focused(orca).catch(() => null)
+          if (active && ws && isRemote(ws) && ws.workspaceId === id) await post()
+        })()
+      }, options.saveRefreshMs)
+    }
+    return next()
+  })
 
   const notify = async (body: string) => {
     await orca.host.call('notifications.show', { title: 'SVN', body })
