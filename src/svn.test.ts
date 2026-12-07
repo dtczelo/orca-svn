@@ -66,6 +66,17 @@ test('refuses paths outside the working copy and unsafe terminal args', () => {
   assert.equal(svn.quoteArg('my file.txt'), '"my file.txt"')
 })
 
+test('svn runs with English messages and keeps the file-name encoding', () => {
+  const env = svn.svnEnv({ PATH: 'x', LANG: 'fr_FR.UTF-8', LC_ALL: 'fr_FR.UTF-8' })
+  assert.equal(env.LC_MESSAGES, 'C')
+  assert.equal(env.LC_ALL, undefined)
+  assert.equal(env.LC_CTYPE, 'fr_FR.UTF-8')
+  assert.equal(env.LANG, 'fr_FR.UTF-8')
+  assert.equal(env.PATH, 'x')
+  assert.equal(svn.svnEnv({ LC_ALL: 'de_DE.UTF-8', LC_CTYPE: 'C.UTF-8' }).LC_CTYPE, 'C.UTF-8')
+  assert.equal(svn.svnEnv({}).LC_ALL, undefined)
+})
+
 test('watcher ignores .svn metadata', () => {
   assert.equal(isSvnMeta('.svn/wc.db'), true)
   assert.equal(isSvnMeta('src\\.svn\\tmp'), true)
@@ -148,4 +159,18 @@ test('hook refusals keep the hook output', () => {
   const e = svn.mapError('svn: E165001: Commit blocked by pre-commit hook (exit code 1) with output:\nNot allowed: ask a reviewer\n')
   assert.equal(e.kind, 'hook')
   assert.equal(e.message, 'Commit blocked by pre-commit hook (exit code 1) with output:\nNot allowed: ask a reviewer')
+})
+
+test('real repo: a French locale still gives English svn output', { skip: !hasSvn() }, async () => {
+  const saved = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE }
+  Object.assign(process.env, { LC_ALL: 'fr_FR.UTF-8', LANG: 'fr_FR.UTF-8', LANGUAGE: 'fr' })
+  try {
+    const { wc } = tempRepo()
+    appendFileSync(join(wc, 'a.txt'), 'fr\n')
+    assert.equal(await svn.commit(svn.defaultRunner, wc, ['a.txt'], 'é'), 2)
+    assert.equal((await svn.update(svn.defaultRunner, wc)).revision, 2)
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
 })
