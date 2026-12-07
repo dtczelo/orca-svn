@@ -125,3 +125,21 @@ test('session: svn reads and a commit through one session', { skip: skip || !has
     t.close()
   }
 })
+
+test('session: a session cut while idle is replaced, and the call retried once', { skip }, async () => {
+  let n = 0
+  // The first session answers once, then fails the next request with ssh's 255, as when the
+  // network dropped it while idle and nothing noticed yet.
+  const spawner: Spawner = (c) => {
+    n++
+    return n === 1 ? { child: spawn('sh', ['-c', 'head -n 6 >/dev/null; printf "@@orca-svn-frame 1 0 3 0\nok\n"; head -n 1 >/dev/null; exit 255'], { windowsHide: true }), bin: 'sh' } : loopbackSpawn(c)
+  }
+  const t = sessionTransport(spawner, noOneShot, undefined, 1)
+  try {
+    assert.equal((await run(t, 'echo first')).stdout, 'ok\n')
+    assert.deepEqual(await run(t, 'echo second'), { stdout: 'second\n', stderr: '', code: 0 })
+    assert.equal(n, 2)
+  } finally {
+    t.close()
+  }
+})

@@ -11,7 +11,7 @@ export const SESSION_IDLE_MS = 120_000
 /** ssh's own stderr kept for error messages (the end of it). */
 const STDERR_KEEP = 16_384
 
-type Job = { script: string; timeoutMs: number; done: (r: RunResult) => void; fail: (e: Error) => void }
+type Job = { script: string; timeoutMs: number; done: (r: RunResult) => void; fail: (e: Error) => void; retried?: boolean }
 
 /** One open `sh -s`; runs one job at a time. `onEnd` fires once when the process is gone. */
 function openSession(config: SshConfig, spawner: Spawner, onEnd: () => void) {
@@ -21,6 +21,8 @@ function openSession(config: SshConfig, spawner: Spawner, onEnd: () => void) {
   let stderr = ''
   let ended = false
   let nextId = 1
+  /** Requests answered: a session that served some and then fails was probably cut while idle. */
+  let answered = 0
   let current: { id: number; job: Job; timer?: ReturnType<typeof setTimeout>; timedOut: boolean } | null = null
 
   const finish = (fn: () => void) => {
@@ -45,6 +47,7 @@ function openSession(config: SshConfig, spawner: Spawner, onEnd: () => void) {
     buf = buf.subarray(body + o + e)
     const job = current.job
     if (Number(id) !== current.id) return finish(() => job.fail(new SvnError('The ssh session got out of step; try again.', 'other')))
+    answered++
     finish(() => job.done({ stdout, stderr: err, code: Number(code) }))
   }
   const end = (code: number | null, error?: Error) => {
@@ -76,6 +79,9 @@ function openSession(config: SshConfig, spawner: Spawner, onEnd: () => void) {
   return {
     get ended() {
       return ended
+    },
+    get answered() {
+      return answered
     },
     run(job: Job) {
       if (ended) return job.done({ stdout: '', stderr, code: 255 })
@@ -140,9 +146,15 @@ export function sessionTransport(
         }
         pump(config, pool)
       }
+      const warm = s.session.answered > 0
       s.session.run({
         ...job,
         done: (r) => {
+          // ssh failed on a session that worked before (cut while idle): once more on a new one.
+          if (r.code === 255 && warm && s.session.ended && !job.retried) {
+            pool.queue.unshift({ ...job, retried: true })
+            return after()
+          }
           after()
           job.done(r)
         },
