@@ -259,15 +259,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ...ws, host }
   }
   /** The focused workspace for an action that remote workspaces do not support yet. */
-  const localTarget = async (what = 'Changing the working copy'): Promise<Target> => {
+  const localTarget = async (what: string): Promise<Target> => {
     const ws = await target()
-    if (ws.host.kind !== 'local') throw invalid(`${what} is not available for remote workspaces yet: they are read-only for now.`)
+    if (ws.host.kind !== 'local') throw invalid(`${what} is not available for remote workspaces yet.`)
     return ws
   }
 
   /** Runs an action, then answers with its message and fresh state. svn errors become messages. */
   const act = async <T>(fn: (ws: Target) => Promise<T>, message: (r: T) => string): Promise<ActionResult & { value?: T }> => {
-    const ws = await localTarget()
+    const ws = await target()
     try {
       const value = await fn(ws)
       forgetHeads()
@@ -729,7 +729,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('svn.ignore', async ({ files, target }) => {
     if (target !== 'git' && target !== 'svn' && target !== 'both') throw invalid('Bad ignore target.')
-    await localTarget('Ignoring files')
     const { message, state } = await act(
       async (ws) => {
         const parts: string[] = []

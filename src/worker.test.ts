@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { JsonValue } from 'orca'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { tempRepo } from './testRepo'
 import { loopback, shPath } from './loopback'
@@ -233,8 +234,9 @@ test('worker: a slow commit reports waiting with what svn printed; hook refusals
   }
 })
 
-function remoteHost(path: string) {
+function remoteHost(path: string, storage: Record<string, JsonValue> = {}) {
   return mockHost({
+    storage,
     results: {
       'workspace.readContext': { workspaceId: `repo1::${path}`, branch: '', displayName: 'vm work', terminals: [] },
       'workspace.list': { workspaces: [], truncated: false },
@@ -278,12 +280,10 @@ test('worker: remote workspace: SSH settings, read-only state over ssh, ssh erro
     assert.equal(ok.info.revision, 1)
     assert.deepEqual(h.data().storage['targets.repo1'], { target: 'vm.example', port: 22 })
 
-    // Read-only for now: history works, write actions and diffs say so.
+    // History works; diffs come later.
     const graph = (await worker.request('svn.history')) as { revisions: { revision: number }[] }
     assert.deepEqual(graph.revisions.map((r) => r.revision), [1])
-    await assert.rejects(worker.request('svn.commit', { files: ['a.txt'], message: 'x' }), /not available for remote workspaces yet/)
     await assert.rejects(worker.request('svn.diff', { file: 'a.txt' }), /Opening diffs is not available/)
-    await assert.rejects(worker.request('svn.update'), /read-only/)
 
     main.options.sshTransport = async () => ({ stdout: '', stderr: 'Host key verification failed.\r\n', code: 255 })
     const bad = (await worker.request('svn.state')) as { status: string; errorKind: string; error: string; host: { label: string } }
@@ -300,6 +300,57 @@ test('worker: remote workspace: SSH settings, read-only state over ssh, ssh erro
     const local = await mountWorker(main, { host: host(wc) })
     await assert.rejects(local.request('svn.hostConfig.get'), /needs no SSH settings/)
     await local.deactivate()
+  } finally {
+    Object.assign(main.options, saved)
+  }
+})
+
+test('worker: remote write actions over ssh: add, commit, revert, mark deleted, ignore, update', async () => {
+  const { wc, other } = tempRepo()
+  const saved = { ...main.options }
+  main.options.sshTransport = loopback
+  try {
+    const worker = await mountWorker(main, { host: remoteHost(shPath(wc), { 'targets.repo1': { target: 'vm' } }) })
+    writeFileSync(join(wc, 'b.txt'), 'b\n')
+    let r = (await worker.request('svn.add', { files: ['b.txt'] })) as { message: string; state: { files: unknown[] } }
+    assert.equal(r.message, 'Added 1 file.')
+    assert.deepEqual(r.state.files, [{ path: 'b.txt', status: 'added' }])
+
+    appendFileSync(join(wc, 'a.txt'), 'two\n')
+    writeFileSync(join(wc, 'c.txt'), 'c\n')
+    const c = (await worker.request('svn.commit', { files: ['a.txt', 'b.txt', 'c.txt'], message: 'remote "commit" $(x)\n\nbody ü' })) as {
+      revision: number
+      state: { files: unknown[] }
+    }
+    assert.equal(c.revision, 2)
+    assert.deepEqual(c.state.files, [])
+    const log = execFileSync('svn', ['log', '-r', '2', '--xml', wc], { encoding: 'utf8' }).replace(/\r\n/g, '\n')
+    assert.ok(log.includes('remote "commit" $(x)\n\nbody ü'), log)
+
+    appendFileSync(join(wc, 'a.txt'), 'oops\n')
+    r = (await worker.request('svn.revert', { files: ['a.txt'] })) as { message: string; state: { files: unknown[] } }
+    assert.deepEqual(r.state.files, [])
+    assert.equal(readFileSync(join(wc, 'a.txt'), 'utf8').replace(/\r\n/g, '\n'), 'one\ntwo\n')
+
+    rmSync(join(wc, 'c.txt'))
+    r = (await worker.request('svn.markDeleted', { files: ['c.txt'] })) as { message: string; state: { files: unknown[] } }
+    assert.deepEqual(r.state.files, [{ path: 'c.txt', status: 'deleted' }])
+    await worker.request('svn.revert', { files: ['c.txt'] })
+
+    writeFileSync(join(wc, 'debug.log'), 'x\n')
+    r = (await worker.request('svn.ignore', { files: ['debug.log'], target: 'both' })) as { message: string; state: { files: unknown[] } }
+    assert.match(r.message, /\/debug\.log to \.gitignore/)
+    assert.match(r.message, /debug\.log to svn:ignore/)
+    assert.equal(readFileSync(join(wc, '.gitignore'), 'utf8'), '/debug.log\n')
+
+    // Someone else commits; the remote working copy updates to it.
+    execFileSync('svn', ['update', '-q'], { cwd: other })
+    appendFileSync(join(other, 'a.txt'), 'theirs\n')
+    execFileSync('svn', ['commit', '-q', '-m', 'theirs'], { cwd: other })
+    const u = (await worker.request('svn.update')) as { message: string }
+    assert.match(u.message, /^Updated to revision \d+\./)
+    assert.ok(readFileSync(join(wc, 'a.txt'), 'utf8').includes('theirs'))
+    await worker.deactivate()
   } finally {
     Object.assign(main.options, saved)
   }
