@@ -32,12 +32,28 @@ function svnPath(): string {
   return (svnBin = onPath ?? SVN_FALLBACKS.find((p) => existsSync(p)) ?? 'svn')
 }
 
+/**
+ * The environment for svn: English messages (the output parsers and error mapping match English
+ * text, and a localized svn such as SlikSVN on a French Windows prints "Révision 2 propagée.").
+ * LC_ALL would override LC_MESSAGES, so it is dropped, its value kept for LC_CTYPE so file names
+ * keep their encoding. Never LC_ALL=C: svn then refuses non-ASCII file names.
+ */
+export function svnEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env }
+  if (out.LC_ALL) {
+    if (!out.LC_CTYPE) out.LC_CTYPE = out.LC_ALL
+    delete out.LC_ALL
+  }
+  out.LC_MESSAGES = 'C'
+  return out
+}
+
 export const defaultRunner: SvnRunner = (args, cwd, timeoutMs, onOutput) =>
   new Promise((done, fail) => {
     const child = execFile(
       svnPath(),
       args,
-      { cwd, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: 'utf8' },
+      { cwd, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: 'utf8', env: svnEnv() },
       (err, stdout, stderr) => {
         if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
           fail(new SvnError('The svn command-line client was not found. Install it and make sure `svn` is on PATH (TortoiseSVN: enable "command line client tools").', 'missing'))
