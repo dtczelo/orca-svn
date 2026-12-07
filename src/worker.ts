@@ -108,9 +108,9 @@ export function probeReport(p: SshProbe, folder: string): HostProbeReport {
   return { ok: problems.length === 0, message: problems.length ? problems.join(' ') : 'Connection works.', lines }
 }
 
-/** Remote hosts are read-only until the write actions are ported (OpenSpec add-remote-workspaces, P3). */
+/** Remote hosts: diff tabs come in P4 (OpenSpec add-remote-workspaces); Orca refuses terminals there. */
 const tagOf = (host: Host): HostTag | undefined =>
-  host.kind === 'ssh' ? { kind: 'ssh', label: (host as ReturnType<typeof sshHost>).label, readOnly: true } : undefined
+  host.kind === 'ssh' ? { kind: 'ssh', label: (host as ReturnType<typeof sshHost>).label, diffs: false, log: false } : undefined
 const invalid = (message: string) => Object.assign(new Error(message), { code: 'invalid_params' })
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err))
 

@@ -97,8 +97,8 @@ const sshSuggestion = atom<string | null>(null)
 const sshReport = atom<HostProbeReport | null>(null)
 const sshError = atom<string | null>(null)
 
-/** A remote workspace whose write actions are not available yet. */
-const readOnly = () => !!read(state)?.host?.readOnly
+/** Diff tabs work on this workspace (not yet on remote ones). */
+const canDiff = () => read(state)?.host?.diffs ?? true
 
 /** Case-insensitive substring match on the path; empty query matches everything. */
 export function matches(f: SvnFile, q: string): boolean {
@@ -329,8 +329,7 @@ function ConfirmDelete(props: { path: string; disabled: boolean }) {
 function FileRow(props: { file: SvnFile }) {
   const f = props.file
   const disabled = !!read(busy)
-  const ro = readOnly()
-  const canTick = committable(f) && f.status !== 'unversioned' && !ro
+  const canTick = committable(f) && f.status !== 'unversioned'
   const confirming = read(confirmRevert) === f.path
   const st = STATUS_CODE[f.status]
   const { name, dir } = splitPath(f.path)
@@ -359,9 +358,8 @@ function FileRow(props: { file: SvnFile }) {
             ) : null}
           </Stack>
         </Box>
-        {ro ? null : (
         <Box direction="row" shrink={false}>
-          {f.status === 'modified' || f.status === 'added' || f.status === 'conflicted' ? (
+          {canDiff() && (f.status === 'modified' || f.status === 'added' || f.status === 'conflicted') ? (
             <IconButton icon="file-text" label={`Diff ${f.path}`} size="sm" variant="ghost" disabled={disabled} onPress={() => diff(f.path)} />
           ) : null}
           {f.status === 'unversioned' && !f.ignored ? (
@@ -383,7 +381,6 @@ function FileRow(props: { file: SvnFile }) {
             <IconButton icon="close" label={`Revert ${f.path}`} size="sm" variant="ghost" disabled={disabled} onPress={() => set(confirmRevert, f.path)} />
           ) : null}
         </Box>
-        )}
       </Box>
       {confirming ? (
         <Row gap="xs">
@@ -764,7 +761,7 @@ function MergeSummary(props: { mr: MergeRequest }) {
               ))}
             </Box>
             <Row>
-              <Button size="sm" variant="ghost" icon="file-text" disabled={!!b} onPress={mergeDiff}>
+              <Button size="sm" variant="ghost" icon="file-text" disabled={!!b || !canDiff()} onPress={mergeDiff}>
                 Open diff
               </Button>
             </Row>
@@ -1064,7 +1061,7 @@ function Header(props: { s: SvnState }) {
   const b = read(busy)
   const info = props.s.info
   const host = props.s.host
-  const ok = props.s.status === 'ok' && !host?.readOnly
+  const ok = props.s.status === 'ok'
   const branch = headerTitle(props.s)
   const tool = (name: string, label: string, icon: 'download' | 'file' | 'refresh' | 'settings', onPress: () => unknown) =>
     b === name ? <Spinner label={`${label}…`} labelHidden /> : <IconButton icon={icon} label={label} size="sm" variant="ghost" disabled={!!b} onPress={onPress} />
@@ -1080,7 +1077,7 @@ function Header(props: { s: SvnState }) {
         </Row>
         <Row gap="none">
           {ok ? tool('update', 'Update', 'download', update) : null}
-          {ok ? tool('log', 'Show log', 'file', log) : null}
+          {ok && (host?.log ?? true) ? tool('log', 'Show log', 'file', log) : null}
           {host ? tool('sshOpen', 'SSH settings', 'settings', openSsh) : null}
           {tool('refresh', 'Refresh', 'refresh', refresh)}
         </Row>
@@ -1088,7 +1085,7 @@ function Header(props: { s: SvnState }) {
       {host ? (
         <Row gap="xs" align="center">
           <Badge tone="neutral">{`SSH · ${host.label}`}</Badge>
-          {host.readOnly ? <Text muted size="xs">read-only</Text> : null}
+          {host.diffs ? null : <Text muted size="xs">diffs not available yet</Text>}
         </Row>
       ) : null}
       {where ? (
@@ -1130,11 +1127,9 @@ function Changes(props: { files: SvnFile[] }) {
           <Text muted size="xs">
             {`${ticks.filter((p) => all.includes(p)).length} of ${all.length} selected`}
           </Text>
-          {readOnly() ? null : (
-            <Button size="sm" variant="ghost" disabled={!!b || !all.length} onPress={() => set(checked, allOn ? [] : all)}>
-              {allOn ? 'Select none' : 'Select all'}
-            </Button>
-          )}
+          <Button size="sm" variant="ghost" disabled={!!b || !all.length} onPress={() => set(checked, allOn ? [] : all)}>
+            {allOn ? 'Select none' : 'Select all'}
+          </Button>
         </Row>
         <FileList files={props.files} />
       </Stack>
@@ -1163,13 +1158,11 @@ function Unversioned(props: { files: SvnFile[] }) {
     <Collapsible title={`Unversioned · ${props.files.length}`} defaultOpen={props.files.length <= 20}>
       <Stack gap="xs">
         <FileList files={props.files} />
-        {readOnly() ? null : (
-          <Row justify="end">
-            <Button size="sm" variant="ghost" icon="add" disabled={!!b} onPress={() => add(props.files.map((f) => f.path))}>
-              Add all
-            </Button>
-          </Row>
-        )}
+        <Row justify="end">
+          <Button size="sm" variant="ghost" icon="add" disabled={!!b} onPress={() => add(props.files.map((f) => f.path))}>
+            Add all
+          </Button>
+        </Row>
       </Stack>
     </Collapsible>
   )
@@ -1223,35 +1216,27 @@ export default function Panel() {
   const q = read(query)
   const shown = s.files.filter((f) => matches(f, q))
   const of = (st: FileStatus[]) => shown.filter((f) => !f.ignored && st.includes(f.status))
-  const ro = !!s.host?.readOnly
   return (
     <Stack gap="sm">
       <Header s={s} />
-      {ro ? null : <Branches />}
-      {s.where?.project && !ro ? <TaskBranch /> : null}
-      {ro ? null : <MergeRequests />}
-      {ro ? (
-        <Callout tone="neutral" title="Remote workspace: read-only for now">
-          Changes, the server revision and SVN History work over SSH. Commit, update, revert and diffs come in a later version.
-        </Callout>
-      ) : null}
+      <Branches />
+      {s.where?.project ? <TaskBranch /> : null}
+      <MergeRequests />
       <Separator />
       {s.behind ? (
         <Callout tone="warning" title="Not on the latest revision">
           <Stack gap="xs">
             <Text size="sm">{`Working copy is at r${s.info?.revision ?? '?'}; the server has r${s.behind.head}.`}</Text>
-            {ro ? null : (
-              <Row>
-                <Button size="sm" variant="outline" icon="download" disabled={!!read(busy)} onPress={update}>
-                  Update to latest
-                </Button>
-              </Row>
-            )}
+            <Row>
+              <Button size="sm" variant="outline" icon="download" disabled={!!read(busy)} onPress={update}>
+                Update to latest
+              </Button>
+            </Row>
           </Stack>
         </Callout>
       ) : null}
       {noticeBox}
-      {!s.files.length ? <Text muted>No local changes.</Text> : ro ? null : <CommitBox files={s.files} />}
+      {s.files.length ? <CommitBox files={s.files} /> : <Text muted>No local changes.</Text>}
       {s.files.length ? <Input label="Search changes" labelHidden type="search" placeholder="Search changed files" value={q} onChange={(v) => set(query, v)} /> : null}
       {s.files.length && !shown.length ? <Text muted size="xs">{`No changed files match "${q.trim()}".`}</Text> : null}
       <Conflicts files={shown.filter((f) => f.status === 'conflicted')} />

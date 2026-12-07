@@ -275,7 +275,7 @@ test('worker: remote workspace: SSH settings, read-only state over ssh, ssh erro
       info: { revision: number }
     }
     assert.equal(ok.status, 'ok')
-    assert.deepEqual(ok.host, { kind: 'ssh', label: 'vm.example', readOnly: true })
+    assert.deepEqual(ok.host, { kind: 'ssh', label: 'vm.example', diffs: false, log: false })
     assert.deepEqual(ok.files, [{ path: 'a.txt', status: 'modified' }])
     assert.equal(ok.info.revision, 1)
     assert.deepEqual(h.data().storage['targets.repo1'], { target: 'vm.example', port: 22 })

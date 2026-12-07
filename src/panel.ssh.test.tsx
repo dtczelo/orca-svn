@@ -2,7 +2,7 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type { HostConfigInfo, SvnState } from './protocol'
 
-const host = { kind: 'ssh' as const, label: 'vm.example', readOnly: true }
+const host = { kind: 'ssh' as const, label: 'vm.example', diffs: false, log: false }
 const info = { url: 'svn://s/r/trunk', relativeUrl: '^/trunk', root: '/srv/wc', revision: 7, lastChangedRevision: 7, lastAuthor: 'jo' }
 const needs: SvnState = { status: 'needs-ssh-config', workspace: 'vm work', files: [] }
 const remoteOk: SvnState = { status: 'ok', workspace: 'vm work', host, info, files: [{ path: 'a.txt', status: 'modified' }, { path: 'n.txt', status: 'unversioned' }], behind: { head: 9 } }
@@ -35,21 +35,62 @@ test('remote workspace without SSH settings: the form tests, then saves the targ
   await view.type({ label: 'Path to svn on the remote machine' }, '/opt/svn/bin/svn')
   await view.press({ text: 'Save' })
   assert.deepEqual(calls[1], { name: 'set', input: { target: 'vm.example', port: 2222, svn: '/opt/svn/bin/svn' } })
-  // Saved: the read-only remote view.
+  // Saved: the remote changes view.
   assert.ok(view.find({ text: 'SSH · vm.example' }))
   assert.equal(view.find({ text: 'SSH access' }), null)
   await view.unmount()
 })
 
-test('remote workspace: read-only changes view, no write controls', async () => {
-  const view = await mount(panel, { host: mockHost({ requests: { 'svn.state': remoteOk } }) })
+test('remote workspace: commit and the other actions, no diff or log yet', async () => {
+  const commits: unknown[] = []
+  const view = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'svn.state': remoteOk,
+        'svn.commit': (input) => (commits.push(input), { message: 'Committed revision 8.', state: { ...remoteOk, files: [] }, revision: 8 })
+      }
+    })
+  })
   assert.ok(view.find({ text: 'SSH · vm.example' }))
-  assert.ok(view.find({ text: 'Remote workspace: read-only for now' }) ?? view.find({ label: 'Remote workspace: read-only for now' }))
-  assert.ok(view.find({ text: 'a.txt' }))
+  assert.ok(view.find({ text: 'diffs not available yet' }))
   assert.ok(view.find({ text: 'Working copy is at r7; the server has r9.' }))
-  for (const text of ['Update to latest', 'Add all', 'Select all']) assert.equal(view.find({ text }), null, text)
-  for (const label of ['Commit message', 'Update', 'Diff a.txt', 'Revert a.txt', 'Add n.txt', ' ']) assert.equal(view.find({ label }), null, label)
-  assert.ok(view.find({ label: 'SSH settings' }))
+  for (const text of ['Update to latest', 'Add all', 'Select all']) assert.ok(view.find({ text }), text)
+  for (const label of ['Update', 'Revert a.txt', 'Add n.txt', 'SSH settings']) assert.ok(view.find({ label }), label)
+  for (const label of ['Diff a.txt', 'Show log']) assert.equal(view.find({ label }), null, label)
+  await view.toggle({ label: ' ' })
+  await view.type({ label: 'Commit message' }, 'Remote fix')
+  await view.press({ text: 'Commit 1 file' })
+  assert.deepEqual(commits, [{ files: ['a.txt'], message: 'Remote fix' }])
+  assert.ok(view.find({ text: 'Committed revision 8.' }))
+  await view.unmount()
+})
+
+test('remote task branch: "New workspace" checks out on the VM', async () => {
+  const s: SvnState = { ...remoteOk, files: [], where: { project: 'app', line: 'trunk' } }
+  const view = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'svn.state': s,
+        'svn.taskBranchInfo': { project: 'app', base: '^/branches/app', trunk: '^/trunk/app' },
+        'svn.taskBranchCreate': {
+          message: 'Created ^/branches/app/fix-x at r9 from ^/trunk/app.',
+          name: 'fix-x',
+          path: '^/branches/app/fix-x',
+          lane: 'b:fix-x',
+          revision: 9,
+          checkout: { folder: '/srv/wc-fix-x', command: 'svn checkout "svn://s/r/branches/app/fix-x" "/srv/wc-fix-x"' },
+          workspaceNote: 'No folder workspaces from plugins.'
+        },
+        'svn.taskBranchCheckout': { folder: '/srv/wc-fix-x', command: 'svn checkout X', ran: { host: 'vm.example', revision: 9 } }
+      }
+    })
+  })
+  await view.press({ text: 'New task branch…' })
+  await view.type({ label: 'Short name' }, 'x thing')
+  await view.press({ text: 'Create' })
+  await view.press({ text: 'New workspace' })
+  assert.ok(view.find({ text: 'Checked out on vm.example' }) ?? view.find({ label: 'Checked out on vm.example' }))
+  assert.ok(view.find({ text: 'Revision 9 is in /srv/wc-fix-x. Add that folder to Orca as a project on the same host to work on it in its own workspace.' }))
   await view.unmount()
 })
 

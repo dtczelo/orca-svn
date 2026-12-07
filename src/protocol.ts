@@ -16,8 +16,9 @@ export type SvnInfo = {
   lastAuthor: string | null
 }
 
-/** The machine of a remote workspace: `label` is the SSH target ("user@vm", "vm:2222"). */
-export type HostTag = { kind: 'ssh'; label: string; readOnly: boolean }
+/** The machine of a remote workspace: `label` is the SSH target ("user@vm", "vm:2222"); `diffs` and
+ *  `log` say whether diff tabs and `svn log` in a terminal work there yet. */
+export type HostTag = { kind: 'ssh'; label: string; diffs: boolean; log: boolean }
 
 export type SvnState = {
   /** `needs-ssh-config`: a remote workspace without SSH settings yet. `ssh-error`: ssh failed
