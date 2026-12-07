@@ -258,6 +258,9 @@ export const WATCH_ALIVE = 'orca-svn-watch: alive'
  *  working copy, for instance); `stat -f -c %T` names. */
 const NETWORK_FS = ['nfs*', 'cifs', 'smb*', 'fuse*', '9p', 'v9fs', 'ceph', 'gluster*', 'afs', 'coda', 'ncpfs', 'davfs*', 'lustre', 'gpfs']
 
+/** The watch script's network check, for reports: `fs` as `stat -f -c %T` prints it. */
+export const isNetworkFs = (fs: string) => NETWORK_FS.some((p) => (p.endsWith('*') ? fs.startsWith(p.slice(0, -1)) : fs === p))
+
 /** A long-running watch of `dir`: prints WATCH_INOTIFY then a line per file event outside
  *  .svn/ and .orca-svn-diffs/, or WATCH_POLL and exits when inotifywait is missing or the folder
  *  is on a network file system. */

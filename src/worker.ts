@@ -5,7 +5,7 @@ import * as svn from './svn'
 import { loadHistory, parseLayout, loadMore, type GraphInput, type LaneUrls } from './history'
 import type { FolderWatch, Host } from './host'
 import { localHost } from './localHost'
-import { normalizeConfig, readSshConfigHosts, sshTransport, type SshConfig, type SshTransport } from './ssh'
+import { isNetworkFs, normalizeConfig, readSshConfigHosts, sshTransport, type SshConfig, type SshTransport } from './ssh'
 import { POLL_MS, probe, sshHost, type SshProbe } from './sshHost'
 import { suggestTarget, type RemoteRef } from './orcaCli'
 import * as project from './project'
@@ -111,7 +111,12 @@ export function probeReport(p: SshProbe, folder: string): HostProbeReport {
     p.svn ? `svn ${p.svnVersion || '?'} at ${p.svn}` : 'svn: not found',
     p.folder ? (p.wcRoot ? `Working copy root: ${p.wcRoot}` : `Folder: ${folder}`) : `Folder: ${folder} (missing)`,
     ...(p.fs ? [`File system: ${p.fs}`] : []),
-    `git: ${yesNo(p.git)} (only for .gitignore checks) · timeout: ${yesNo(p.timeout)} · inotifywait: ${yesNo(p.inotifywait)}`
+    `git: ${yesNo(p.git)} (only for .gitignore checks) · timeout: ${yesNo(p.timeout)} · inotifywait: ${yesNo(p.inotifywait)}`,
+    p.fs && isNetworkFs(p.fs)
+      ? `Auto-refresh: every ${Math.round(options.sshPollMs / 1000)} s (network file system: edits made from other machines raise no events)`
+      : p.inotifywait
+        ? 'Auto-refresh: on file changes (inotifywait)'
+        : `Auto-refresh: every ${Math.round(options.sshPollMs / 1000)} s (install inotify-tools on the VM to refresh on file changes)`
   ]
   return { ok: problems.length === 0, message: problems.length ? problems.join(' ') : 'Connection works.', lines }
 }
