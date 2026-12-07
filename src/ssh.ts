@@ -37,6 +37,8 @@ export function checkConfig(config: unknown): string | null {
   if (c.svn !== undefined && c.svn !== null && c.svn !== '') {
     if (typeof c.svn !== 'string' || CONTROL.test(c.svn) || c.svn.startsWith('-')) return 'Bad path to svn.'
     if (!c.svn.startsWith('/')) return 'The path to svn must be absolute (e.g. /usr/bin/svn), or empty to use svn from PATH.'
+    if (c.svn.endsWith('/'))
+      return 'The path to svn is the svn program (e.g. /usr/bin/svn), not a folder: leave it empty to use svn from PATH. The working copy is the workspace folder.'
   }
   return null
 }

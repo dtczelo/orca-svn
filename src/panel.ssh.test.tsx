@@ -32,7 +32,7 @@ test('remote workspace without SSH settings: the form tests, then saves the targ
   assert.deepEqual(calls[0], { name: 'test', input: { target: 'vm.example', port: 2222 } })
   assert.ok(view.find({ text: '/srv/wc is not an SVN working copy.' }) ?? view.find({ label: '/srv/wc is not an SVN working copy.' }))
   assert.ok(view.find({ text: 'svn 1.9.3 at /usr/bin/svn' }))
-  await view.type({ label: 'Path to svn on the remote machine' }, '/opt/svn/bin/svn')
+  await view.type({ label: 'Path to the svn program (optional)' }, '/opt/svn/bin/svn')
   await view.press({ text: 'Save' })
   assert.deepEqual(calls[1], { name: 'set', input: { target: 'vm.example', port: 2222, svn: '/opt/svn/bin/svn' } })
   // Saved: the remote changes view.

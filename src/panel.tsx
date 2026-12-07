@@ -995,7 +995,14 @@ function SshSettingsForm(props: { s: SvnState }) {
         <Input label="SSH target" placeholder="user@host or a Host from ~/.ssh/config" value={target} disabled={!!b} onChange={(v) => set(sshTarget, v)} onSubmit={() => void testSsh()} />
         {suggestion ? <Text muted size="xs">{`Orca reaches this workspace through ${suggestion}.`}</Text> : null}
         <Input label="Port" placeholder="22 or from ~/.ssh/config" value={read(sshPort)} disabled={!!b} onChange={(v) => set(sshPort, v)} />
-        <Input label="Path to svn on the remote machine" placeholder="svn (from PATH)" value={read(sshSvn)} disabled={!!b} onChange={(v) => set(sshSvn, v)} />
+        <Input
+          label="Path to the svn program (optional)"
+          placeholder="Empty: svn from PATH, or e.g. /usr/bin/svn"
+          value={read(sshSvn)}
+          disabled={!!b}
+          onChange={(v) => set(sshSvn, v)}
+        />
+        <Text muted size="xs">{`Not the working copy: that is the workspace folder, ${info.folder}.`}</Text>
         <Row gap="xs" wrap>
           <Button size="sm" variant="outline" icon="plug" disabled={!!b} onPress={testSsh}>
             {b === 'sshTest' ? 'Testing…' : 'Test connection'}

@@ -66,6 +66,7 @@ test('checkConfig: refuses targets ssh could read as options', () => {
   assert.match(ssh.checkConfig({ target: 'vm', port: 1.5 }) ?? '', /port/)
   assert.match(ssh.checkConfig({ target: 'vm', svn: 'svn' }) ?? '', /absolute/)
   assert.match(ssh.checkConfig({ target: 'vm', svn: '/x\n' }) ?? '', /Bad path/)
+  assert.match(ssh.checkConfig({ target: 'vm', svn: '/opt/wc/' }) ?? '', /not a folder/)
   assert.match(ssh.checkConfig(null) ?? '', /Enter an SSH target/)
   assert.deepEqual(ssh.normalizeConfig({ target: ' vm ', port: 22, svn: '', extra: 1 }), { target: 'vm', port: 22 })
 })

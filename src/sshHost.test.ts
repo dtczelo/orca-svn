@@ -91,6 +91,11 @@ test('probe: reports svn, the folder and its working-copy root', { skip }, async
   const none = await probe({ target: 'loopback' }, '/no/such/folder', loopback)
   assert.equal(none.folder, false)
   assert.equal(none.wcRoot, '')
+  // The working copy typed as the path to svn: not a runnable svn, flagged as a folder.
+  const dir = await probe({ target: 'loopback', svn: shPath(wc) }, shPath(wc), loopback)
+  assert.equal(dir.svn, '')
+  assert.equal(dir.svnIsDir, true)
+  assert.equal(p.svnIsDir, false)
   assert.equal(readFileSync(join(wc, 'a.txt'), 'utf8'), 'one\n')
 })
 

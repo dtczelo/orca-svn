@@ -93,10 +93,15 @@ export function probeReport(p: SshProbe, folder: string): HostProbeReport {
   const version = /^(\d+)\.(\d+)/.exec(p.svnVersion)
   const oldSvn = !!version && (Number(version[1]) < 1 || (Number(version[1]) === 1 && Number(version[2]) < 9))
   const problems: string[] = []
-  if (!p.svn) problems.push('svn was not found on the remote machine: install Subversion there, or set the path to svn.')
+  const svnRuns = !!p.svn && !!p.svnVersion
+  if (p.svnIsDir)
+    problems.push('"Path to svn" is a folder: it must be the svn program (e.g. /usr/bin/svn), or empty to use svn from PATH. The working copy is the workspace folder.')
+  else if (!p.svn) problems.push('svn was not found on the remote machine: install Subversion there, or set the path to svn.')
+  else if (!p.svnVersion) problems.push(`${p.svn} does not answer svn --version: check the path to svn.`)
   else if (oldSvn) problems.push(`svn ${p.svnVersion} is too old: 1.9 or newer is needed.`)
   if (!p.folder) problems.push(`${folder} does not exist on the remote machine.`)
-  else if (p.svn && !oldSvn && !p.wcRoot) problems.push(`${folder} is not an SVN working copy.`)
+  // Without a working svn, the working-copy check means nothing.
+  else if (svnRuns && !oldSvn && !p.wcRoot) problems.push(`${folder} is not an SVN working copy.`)
   const yesNo = (b: boolean) => (b ? 'yes' : 'no')
   const lines = [
     `Connected as ${p.user || '?'} (${p.os || 'unknown system'}).`,

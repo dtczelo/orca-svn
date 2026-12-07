@@ -122,8 +122,10 @@ export function sshHost(config: SshConfig, transport: SshTransport = sshTranspor
 export type SshProbe = {
   os: string
   user: string
-  /** Path of svn on the VM, empty when missing. */
+  /** Path of svn on the VM, empty when missing or not a runnable file. */
   svn: string
+  /** The configured path to svn is a folder (often the working copy typed in the wrong field). */
+  svnIsDir: boolean
   svnVersion: string
   git: boolean
   inotifywait: boolean
@@ -141,7 +143,9 @@ export async function probe(config: SshConfig, folder: string | null, transport:
     'has() { command -v "$1" >/dev/null 2>&1 && echo yes || echo no; }',
     'echo "os=$(uname -sr 2>/dev/null)"',
     'echo "user=$(id -un 2>/dev/null)"',
-    `echo "svn=$(command -v ${shq(svnBin)} 2>/dev/null)"`,
+    // command -v prints an absolute path even when it is a folder: keep only a runnable file.
+    `p=$(command -v ${shq(svnBin)} 2>/dev/null); if [ -f "$p" ] && [ -x "$p" ]; then echo "svn=$p"; else echo svn=; fi`,
+    ...(svnBin.includes('/') ? [`if [ -d ${shq(svnBin)} ]; then echo svnIsDir=yes; fi`] : []),
     `echo "svnVersion=$(${shq(svnBin)} --version --quiet 2>/dev/null)"`,
     'echo "git=$(has git)"; echo "inotifywait=$(has inotifywait)"; echo "timeout=$(has timeout)"',
     ...(folder
@@ -166,6 +170,7 @@ export async function probe(config: SshConfig, folder: string | null, transport:
     user: kv.get('user') ?? '',
     svn: kv.get('svn') ?? '',
     svnVersion: kv.get('svnVersion') ?? '',
+    svnIsDir: yes('svnIsDir'),
     git: yes('git'),
     inotifywait: yes('inotifywait'),
     timeout: yes('timeout'),

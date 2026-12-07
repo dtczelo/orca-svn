@@ -355,3 +355,18 @@ test('worker: remote write actions over ssh: add, commit, revert, mark deleted, 
     Object.assign(main.options, saved)
   }
 })
+
+test('probeReport: a folder in "Path to svn" is named, not reported as "not a working copy"', () => {
+  const base = { os: 'Linux', user: 'u', git: true, inotifywait: false, timeout: true, folder: true, wcRoot: '', fs: 'ext2/ext3' }
+  const dir = main.probeReport({ ...base, svn: '', svnVersion: '', svnIsDir: true }, '/srv/wc')
+  assert.equal(dir.ok, false)
+  assert.match(dir.message, /"Path to svn" is a folder/)
+  assert.ok(!/not an SVN working copy/.test(dir.message))
+  const broken = main.probeReport({ ...base, svn: '/opt/svn', svnVersion: '', svnIsDir: false }, '/srv/wc')
+  assert.match(broken.message, /does not answer svn --version/)
+  assert.ok(!/not an SVN working copy/.test(broken.message))
+  const notWc = main.probeReport({ ...base, svn: '/usr/bin/svn', svnVersion: '1.14.5', svnIsDir: false }, '/srv/wc')
+  assert.match(notWc.message, /\/srv\/wc is not an SVN working copy/)
+  const ok = main.probeReport({ ...base, svn: '/usr/bin/svn', svnVersion: '1.14.5', svnIsDir: false, wcRoot: '/srv/wc' }, '/srv/wc')
+  assert.equal(ok.ok, true)
+})
