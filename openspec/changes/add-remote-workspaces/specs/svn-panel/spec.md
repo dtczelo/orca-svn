@@ -7,6 +7,22 @@ When the focused workspace's working copy is on another machine (a paired Orca r
 - **WHEN** the focused workspace is on a paired Orca runtime and no SSH target is configured for it
 - **THEN** the panel offers to configure SSH access and runs no svn command
 
+#### Scenario: SSH settings are tested, then saved per remote repository
+- **WHEN** the user enters an SSH target (a ~/.ssh/config Host or user@host), tests it and saves it
+- **THEN** the test reports the remote svn version, whether the folder is a working copy and the helper tools present, and the target is saved for that repository without any password
+
+#### Scenario: A target that ssh could read as an option is refused
+- **WHEN** the SSH target starts with "-" or contains spaces or control characters
+- **THEN** the plugin refuses it and never starts ssh with it
+
+#### Scenario: Read-only remote state
+- **WHEN** a remote workspace has SSH settings and its folder is a working copy
+- **THEN** the panel shows its changes, revision, the server revision and SVN History, marks the workspace "SSH · <target>" and read-only, and write actions answer that they are not available yet
+
+#### Scenario: ssh fails
+- **WHEN** ssh exits 255 (login refused, unknown host key, unreachable host)
+- **THEN** the panel shows what failed and how to fix it, with Retry and SSH settings, and never accepts a host key by itself
+
 #### Scenario: Remote paths on a Windows desktop
 - **WHEN** the working copy is `/opt/wc` on a Linux VM and Orca runs on Windows
 - **THEN** paths are checked and joined with posix rules (`/opt/wc/dir/a.txt`), never as `C:\opt\wc\dir\a.txt`

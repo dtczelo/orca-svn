@@ -18,7 +18,9 @@ export type FolderWatch = { path: string; close(): void }
 export class SvnError extends Error {
   constructor(
     message: string,
-    readonly kind: 'missing' | 'not-wc' | 'auth' | 'out-of-date' | 'conflict' | 'timeout' | 'hook' | 'other',
+    readonly kind: | 'missing' | 'not-wc' | 'auth' | 'out-of-date' | 'conflict' | 'timeout' | 'hook' | 'other'
+      /** ssh itself failed (remote hosts): login refused, host key, network, ssh setup. */
+      | 'ssh-auth' | 'ssh-hostkey' | 'ssh-unreachable' | 'ssh-config',
     readonly detail = ''
   ) {
     super(message)
@@ -26,8 +28,8 @@ export class SvnError extends Error {
 }
 
 export interface Host {
-  readonly kind: 'local'
-  /** Identifies the machine in caches and the watcher ("local", later a host id). */
+  readonly kind: 'local' | 'ssh'
+  /** Identifies the machine in caches and the watcher ("local", "ssh user@vm:22"). */
   readonly key: string
   /** Path rules of the machine (node:path locally, path.posix for a remote Unix host). */
   readonly path: PlatformPath

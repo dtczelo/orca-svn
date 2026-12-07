@@ -9,10 +9,10 @@
 
 ## 2. P2 — SSH transport, read-only
 
-- [ ] 2.1 `src/ssh.ts`: target validation, `shq`, script builder (`{ exec </dev/null; … }`, `unset LC_ALL; LC_MESSAGES=C`), ssh env (`PROGRAMDATA`, `HOME`), `mapSshError`
-- [ ] 2.2 `SshHost`; workspace → target resolution (runtime ids from `readContext`, `ssh:` host ids); per-workspace config in `storage:own`
-- [ ] 2.3 Panel: "Configure SSH access" form, connection test, host badge, ssh error states
-- [ ] 2.4 Loopback transport tests (local `sh -s`) on real `svnadmin` repos
+- [x] 2.1 `src/ssh.ts`: target validation, `shq`, script builder (`{ exec </dev/null; … }`, `unset LC_ALL; LC_MESSAGES=C`), ssh env (`PROGRAMDATA`, `HOME`), `mapSshError`
+- [x] 2.2 `SshHost`; workspace → target resolution (runtime ids from `readContext`, `ssh:` host ids); per-workspace config in `storage:own`
+- [x] 2.3 Panel: "Configure SSH access" form, connection test, host badge, ssh error states
+- [x] 2.4 Loopback transport tests (local `sh -s`) on real `svnadmin` repos
 
 ## 3. P3 — Remote write actions
 

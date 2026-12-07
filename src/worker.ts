@@ -1,10 +1,13 @@
 // The plugin's worker: reads SVN state for the focused workspace and runs svn actions.
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { ActionResult, SvnInfo, SvnState } from './protocol'
+import type { ActionResult, HostProbeReport, HostTag, SvnInfo, SvnState } from './protocol'
 import * as svn from './svn'
 import { loadHistory, parseLayout, loadMore, type GraphInput, type LaneUrls } from './history'
 import type { FolderWatch, Host } from './host'
 import { localHost } from './localHost'
+import { normalizeConfig, readSshConfigHosts, sshTransport, type SshConfig, type SshTransport } from './ssh'
+import { probe, sshHost, type SshProbe } from './sshHost'
+import { suggestTarget, type RemoteRef } from './orcaCli'
 import * as project from './project'
 import * as merge from './merge'
 import { taskBranchName } from './taskName'
@@ -14,8 +17,20 @@ export const WORKSPACE_NOTE =
   "Orca's plugin API can only create Git worktree workspaces (workspace.create), not open a new folder, so the plugin checks the branch out for you; then add that folder to Orca as a project to work on it in its own workspace."
 
 /** Injection points and timings; tests change them. */
-export const options: { runner: svn.SvnRunner; watchDelayMs: number; statusTimeoutMs: number; commitWaitMs: number } = {
+export const options: {
+  runner: svn.SvnRunner
+  sshTransport: SshTransport
+  /** Guesses the ssh target of a remote workspace (the orca CLI); null when it cannot tell. */
+  suggestTarget: (ref: RemoteRef) => Promise<string | null>
+  sshAliases: () => Promise<string[]>
+  watchDelayMs: number
+  statusTimeoutMs: number
+  commitWaitMs: number
+} = {
   runner: svn.defaultRunner,
+  sshTransport,
+  suggestTarget: (ref) => suggestTarget(ref),
+  sshAliases: readSshConfigHosts,
   watchDelayMs: 750,
   /** How long a commit may run before the panel shows it as waiting (on a hook, approval, network). */
   commitWaitMs: 4000,
@@ -24,15 +39,20 @@ export const options: { runner: svn.SvnRunner; watchDelayMs: number; statusTimeo
 
 /** The running watcher and the host key + path it watches. */
 let current: { key: string; watch: FolderWatch } | null = null
+/** False once deactivated: a refresh still running then must not start a new watcher. */
+let active = false
 function stopWatching(): void {
   current?.watch.close()
   current = null
 }
 export function deactivate(): void {
+  active = false
   stopWatching()
 }
 
-type Focus = { workspaceId: string; path: string; hostId: string | null; name: string }
+/** The focused workspace. `repoId` is set for a workspace of a paired Orca server (id
+ *  "<repoId>::/remote/path"), which workspace.list does not show. */
+type Focus = { workspaceId: string; path: string; hostId: string | null; name: string; repoId: string | null }
 /** A workspace svn can work on: where it is and the machine it is on. */
 type Target = Focus & { host: Host }
 
@@ -41,15 +61,56 @@ async function focused(orca: OrcaWorkerApi): Promise<Focus | null> {
   if (!ctx?.workspaceId) return null
   const { workspaces } = await orca.host.call('workspace.list')
   const row = workspaces.find((w) => w.id === ctx.workspaceId)
-  if (!row) return null
-  return { workspaceId: row.id, path: row.path, hostId: row.hostId, name: ctx.displayName }
+  if (row) return { workspaceId: row.id, path: row.path, hostId: row.hostId, name: ctx.displayName, repoId: null }
+  const m = /^(.+?)::(\/.*)$/.exec(ctx.workspaceId)
+  if (m) return { workspaceId: ctx.workspaceId, path: m[2], hostId: null, name: ctx.displayName, repoId: m[1] }
+  return null
 }
 
-const isRemote = (ws: Focus) => !!ws.hostId && ws.hostId !== 'local'
-/** The machine a workspace's working copy is on; null when the plugin cannot reach it yet. */
-function hostFor(ws: Focus): Host | null {
-  return isRemote(ws) ? null : localHost(options.runner)
+const isRemote = (ws: Focus) => ws.repoId != null || (!!ws.hostId && ws.hostId !== 'local')
+/** Storage key of a remote workspace's SSH settings: per repository of a paired server (stable
+ *  whatever the path), per Orca SSH host otherwise. */
+const configKey = (ws: Focus) => (ws.repoId != null ? `targets.${ws.repoId}` : `hosts.${ws.hostId}`)
+
+async function savedConfig(orca: OrcaWorkerApi, ws: Focus): Promise<SshConfig | null> {
+  const value = await orca.storage.get(configKey(ws))
+  if (!value) return null
+  try {
+    return normalizeConfig(value)
+  } catch {
+    return null
+  }
 }
+
+/** The machine a workspace's working copy is on; null for a remote one without SSH settings. */
+async function hostFor(orca: OrcaWorkerApi, ws: Focus): Promise<Host | null> {
+  if (!isRemote(ws)) return localHost(options.runner)
+  const config = await savedConfig(orca, ws)
+  return config ? sshHost(config, options.sshTransport) : null
+}
+/** "Test connection" findings as the lines the panel shows; ok when svn and the folder are usable. */
+export function probeReport(p: SshProbe, folder: string): HostProbeReport {
+  const version = /^(\d+)\.(\d+)/.exec(p.svnVersion)
+  const oldSvn = !!version && (Number(version[1]) < 1 || (Number(version[1]) === 1 && Number(version[2]) < 9))
+  const problems: string[] = []
+  if (!p.svn) problems.push('svn was not found on the remote machine: install Subversion there, or set the path to svn.')
+  else if (oldSvn) problems.push(`svn ${p.svnVersion} is too old: 1.9 or newer is needed.`)
+  if (!p.folder) problems.push(`${folder} does not exist on the remote machine.`)
+  else if (p.svn && !oldSvn && !p.wcRoot) problems.push(`${folder} is not an SVN working copy.`)
+  const yesNo = (b: boolean) => (b ? 'yes' : 'no')
+  const lines = [
+    `Connected as ${p.user || '?'} (${p.os || 'unknown system'}).`,
+    p.svn ? `svn ${p.svnVersion || '?'} at ${p.svn}` : 'svn: not found',
+    p.folder ? (p.wcRoot ? `Working copy root: ${p.wcRoot}` : `Folder: ${folder}`) : `Folder: ${folder} (missing)`,
+    ...(p.fs ? [`File system: ${p.fs}`] : []),
+    `git: ${yesNo(p.git)} (only for .gitignore checks) · timeout: ${yesNo(p.timeout)} · inotifywait: ${yesNo(p.inotifywait)}`
+  ]
+  return { ok: problems.length === 0, message: problems.length ? problems.join(' ') : 'Connection works.', lines }
+}
+
+/** Remote hosts are read-only until the write actions are ported (OpenSpec add-remote-workspaces, P3). */
+const tagOf = (host: Host): HostTag | undefined =>
+  host.kind === 'ssh' ? { kind: 'ssh', label: (host as ReturnType<typeof sshHost>).label, readOnly: true } : undefined
 const invalid = (message: string) => Object.assign(new Error(message), { code: 'invalid_params' })
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
@@ -104,25 +165,31 @@ async function whereOf(host: Host, cwd: string, info: SvnInfo): Promise<SvnState
 
 export async function readState(orca: OrcaWorkerApi): Promise<SvnState> {
   let workspace: string | undefined
+  let tag: { host?: HostTag } = {}
   try {
     const ws = await focused(orca)
     if (!ws) return { status: 'no-workspace', files: [] }
     workspace = ws.name
-    const host = hostFor(ws)
-    if (!host) return { status: 'remote', workspace, files: [] }
+    const host = await hostFor(orca, ws)
+    if (!host) return { status: 'needs-ssh-config', workspace, files: [] }
+    const t = tagOf(host)
+    if (t) tag = { host: t }
     const info = await svn.info(host, ws.path)
     const files = await svn.status(host, ws.path, options.statusTimeoutMs)
     const [head, where] = await Promise.all([headOf(host, ws.path, info.url), whereOf(host, ws.path, info)])
     const rev = info.revision ?? 0
-    return { status: 'ok', workspace, info, files, ...(where ? { where } : {}), ...(head != null && rev < head ? { behind: { head } } : {}) }
+    return { status: 'ok', workspace, ...tag, info, files, ...(where ? { where } : {}), ...(head != null && rev < head ? { behind: { head } } : {}) }
   } catch (err) {
-    if (err instanceof svn.SvnError && err.kind === 'not-wc') return { status: 'not-wc', workspace, files: [] }
-    if (err instanceof svn.SvnError && err.kind === 'missing') return { status: 'svn-missing', workspace, files: [], error: err.message }
-    return { status: 'error', workspace, files: [], error: errText(err) }
+    if (err instanceof svn.SvnError && err.kind.startsWith('ssh-'))
+      return { status: 'ssh-error', workspace, ...tag, files: [], error: err.message, errorKind: err.kind }
+    if (err instanceof svn.SvnError && err.kind === 'not-wc') return { status: 'not-wc', workspace, ...tag, files: [] }
+    if (err instanceof svn.SvnError && err.kind === 'missing') return { status: 'svn-missing', workspace, ...tag, files: [], error: err.message }
+    return { status: 'error', workspace, ...tag, files: [], error: errText(err) }
   }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  active = true
   /** Single-flight state reads: a request during a run schedules exactly one rerun. */
   let running: Promise<SvnState> | null = null
   let again = false
@@ -150,13 +217,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     let target: { host: Host; path: string } | null = null
     try {
       const ws = await focused(orca)
-      const host = ws && hostFor(ws)
+      const host = ws && (await hostFor(orca, ws))
       const ok = state ? state.status === 'ok' : true
       if (ws && host && ok) target = { host, path: ws.path }
     } catch {
       target = null
     }
     const key = target && `${target.host.key} ${target.path}`
+    if (!active) return
     if ((current?.key ?? null) === key) return
     stopWatching()
     if (!target || !key) return
@@ -186,14 +254,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   const target = async (): Promise<Target> => {
     const ws = await focused(orca)
     if (!ws) throw invalid('No workspace is focused.')
-    const host = hostFor(ws)
-    if (!host) throw invalid('Remote workspaces are not supported yet.')
+    const host = await hostFor(orca, ws)
+    if (!host) throw invalid('Set up SSH access for this remote workspace first.')
     return { ...ws, host }
+  }
+  /** The focused workspace for an action that remote workspaces do not support yet. */
+  const localTarget = async (what = 'Changing the working copy'): Promise<Target> => {
+    const ws = await target()
+    if (ws.host.kind !== 'local') throw invalid(`${what} is not available for remote workspaces yet: they are read-only for now.`)
+    return ws
   }
 
   /** Runs an action, then answers with its message and fresh state. svn errors become messages. */
   const act = async <T>(fn: (ws: Target) => Promise<T>, message: (r: T) => string): Promise<ActionResult & { value?: T }> => {
-    const ws = await target()
+    const ws = await localTarget()
     try {
       const value = await fn(ws)
       forgetHeads()
@@ -215,6 +289,58 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
 
   orca.panels.handle('svn.state', () => refresh())
+
+  // ---------- SSH settings of a remote workspace ----------
+  const remoteFocus = async () => {
+    const ws = await focused(orca)
+    if (!ws) throw invalid('No workspace is focused.')
+    if (!isRemote(ws)) throw invalid('This workspace is on this computer: it needs no SSH settings.')
+    return ws
+  }
+  const sshConfigOf = (input: unknown): SshConfig => {
+    try {
+      return normalizeConfig(input)
+    } catch (err) {
+      throw invalid(errText(err))
+    }
+  }
+  /** Settings changed: drop what was cached for the old host and read the state again. */
+  const reconnect = async () => {
+    forgetHeads()
+    forgetProjects()
+    historyInput = null
+    return refresh()
+  }
+  orca.panels.handle('svn.hostConfig.get', async () => {
+    const ws = await remoteFocus()
+    const [config, aliases] = await Promise.all([savedConfig(orca, ws), options.sshAliases().catch(() => [])])
+    return { workspace: ws.name, folder: ws.path, scope: ws.repoId != null ? ('repo' as const) : ('host' as const), config, aliases }
+  })
+  orca.panels.handle('svn.hostConfig.suggest', async () => {
+    const ws = await remoteFocus()
+    const suggestion = await options.suggestTarget({ workspaceId: ws.workspaceId, repoId: ws.repoId, hostId: ws.hostId }).catch(() => null)
+    return { suggestion }
+  })
+  orca.panels.handle('svn.hostConfig.test', async (input) => {
+    const ws = await remoteFocus()
+    const config = sshConfigOf(input)
+    try {
+      return probeReport(await probe(config, ws.path, options.sshTransport), ws.path)
+    } catch (err) {
+      return { ok: false, message: errText(err), lines: [] }
+    }
+  })
+  orca.panels.handle('svn.hostConfig.set', async (input) => {
+    const ws = await remoteFocus()
+    const config = sshConfigOf(input)
+    await orca.storage.set(configKey(ws), config)
+    return reconnect()
+  })
+  orca.panels.handle('svn.hostConfig.clear', async () => {
+    const ws = await remoteFocus()
+    await orca.storage.delete(configKey(ws))
+    return reconnect()
+  })
   orca.panels.handle('svn.update', async () => {
     const { message, state } = await doUpdate()
     return { message, state }
@@ -274,7 +400,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const openTerminal = async (title: string, command: string) => {
-    const ws = await target()
+    const ws = await localTarget('Opening svn in a terminal')
     return orca.host.call('terminal.create', { workspaceId: ws.workspaceId, title, command })
   }
   /** Saves `content` as a .svndiff file and opens it in an SVN Diff editor tab. */
@@ -300,7 +426,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     throw invalid(`Orca could not open ${rel}: ${errText(last)}`)
   }
   orca.panels.handle('svn.diff', async ({ file }) => {
-    const ws = await target()
+    const ws = await localTarget('Opening diffs')
     return svnInvalid(async () => {
       const [{ text, truncated }, info] = await Promise.all([svn.diffWorking(ws.host, ws.path, file, 20_000_000), svn.info(ws.host, ws.path)])
       const header = `# ${file}: working copy vs BASE\n` + (truncated ? '# Cut off at 20 MB.\n' : '') + '\n'
@@ -373,7 +499,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.openDiff', async ({ lane, revision }) => {
-    const ws = await target()
+    const ws = await localTarget('Opening diffs')
     const rev = checkRev(revision)
     const url = laneUrl(lane)
     return svnInvalid(async () => {
@@ -421,7 +547,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return svnInvalid(() => guardSwitch(ws, url))
   })
   orca.panels.handle('svn.branchCreate', async ({ name, message }) => {
-    const ws = await target()
+    const ws = await localTarget('Creating branches')
     return svnInvalid(async () => {
       const info = await svn.info(ws.host, ws.path)
       const root = rootOf(info)
@@ -454,7 +580,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('svn.taskBranchCreate', async ({ type, name, message }) => {
     const n = taskBranchName(type, typeof name === 'string' ? name : '')
     if ('error' in n) throw invalid(n.error)
-    const ws = await target()
+    const ws = await localTarget('Creating branches')
     return svnInvalid(async () => {
       const t = await taskScope(ws)
       if (t.scope.branches.some((b) => b.name === n.name)) throw invalid(`Branch ${n.name} already exists in ^${t.base}.`)
@@ -485,7 +611,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.taskBranchSwitch', async ({ lane }) => {
-    const pre = await target()
+    const pre = await localTarget('Switching branches')
     if (typeof lane !== 'string' || !lane.startsWith('b:')) throw invalid('Pick a task branch.')
     if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(pre))
     const url = laneUrl(lane)
@@ -498,7 +624,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { blockers: [], result: { message: r.message, state: r.state } }
   })
   orca.panels.handle('svn.taskBranchCheckout', async ({ lane }) => {
-    const ws = await target()
+    const ws = await localTarget('Checking out branches')
     if (typeof lane !== 'string' || !lane.startsWith('b:')) throw invalid('Pick a task branch.')
     if (!branchUrls.has(lane)) await svnInvalid(() => listBranches(ws))
     const url = laneUrl(lane)
@@ -561,7 +687,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.mergeDiff', async ({ lane }) => {
-    const ws = await target()
+    const ws = await localTarget('Opening diffs')
     return svnInvalid(async () => {
       const p = await mergePair(ws, lane)
       const out = await svn.svn(ws.host, ['diff', `--old=${p.target}`, `--new=${p.source}`], ws.path, svn.LONG_TIMEOUT_MS)
@@ -572,7 +698,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
   orca.panels.handle('svn.mergeAccept', async ({ lane }) => {
-    const pre = await target()
+    const pre = await localTarget('Merging')
     const p = await svnInvalid(() => mergePair(pre, lane))
     const check = merge.checkTarget(p.info.url, p.target, await svnInvalid(() => svn.status(pre.host, pre.path, options.statusTimeoutMs)))
     if (check) throw invalid(check.block)
@@ -594,7 +720,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('svn.switch', async ({ lane }) => {
     const url = laneUrl(lane)
-    const pre = await target()
+    const pre = await localTarget('Switching branches')
     const check = await svnInvalid(() => guardSwitch(pre, url))
     if (check.block) throw invalid(check.block)
     const { message, state } = await act((ws) => svn.switchTo(ws.host, ws.path, url), (r) => `Switched to ${lane.replace(/^b:/, '')}${r != null ? ` at r${r}` : ''}.`)
@@ -603,6 +729,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('svn.ignore', async ({ files, target }) => {
     if (target !== 'git' && target !== 'svn' && target !== 'both') throw invalid('Bad ignore target.')
+    await localTarget('Ignoring files')
     const { message, state } = await act(
       async (ws) => {
         const parts: string[] = []

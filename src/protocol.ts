@@ -16,9 +16,17 @@ export type SvnInfo = {
   lastAuthor: string | null
 }
 
+/** The machine of a remote workspace: `label` is the SSH target ("user@vm", "vm:2222"). */
+export type HostTag = { kind: 'ssh'; label: string; readOnly: boolean }
+
 export type SvnState = {
-  status: 'no-workspace' | 'remote' | 'not-wc' | 'svn-missing' | 'ok' | 'error'
+  /** `needs-ssh-config`: a remote workspace without SSH settings yet. `ssh-error`: ssh failed
+   *  (`error` says why; `errorKind` is ssh-auth, ssh-hostkey, ssh-unreachable or ssh-config). */
+  status: 'no-workspace' | 'needs-ssh-config' | 'ssh-error' | 'not-wc' | 'svn-missing' | 'ok' | 'error'
   workspace?: string
+  /** Set for a remote workspace once it has SSH settings. */
+  host?: HostTag
+  errorKind?: string
   info?: SvnInfo
   files: SvnFile[]
   error?: string
@@ -27,6 +35,22 @@ export type SvnState = {
   /** Project and line in a multi-project repository, e.g. { project: 'clinicsys', line: 'trunk' }. */
   where?: { project: string | null; line: string }
 }
+
+/** How the worker reaches a remote workspace. No password is ever stored: ssh uses your keys. */
+export type SshSettings = { target: string; port?: number; svn?: string }
+/** The SSH settings form of a remote workspace. */
+export type HostConfigInfo = {
+  workspace: string
+  /** The working copy's path on the remote machine. */
+  folder: string
+  /** `repo`: saved for this repository of a paired Orca server; `host`: for this Orca SSH host. */
+  scope: 'repo' | 'host'
+  config: SshSettings | null
+  /** Host aliases from ~/.ssh/config, to pick from. */
+  aliases: string[]
+}
+/** Result of "Test connection". */
+export type HostProbeReport = { ok: boolean; message: string; lines: string[] }
 
 /** What an action reports back to the panel, plus fresh state. */
 export type ActionResult = { message: string; state: SvnState }
@@ -102,6 +126,16 @@ declare module 'orca' {
   interface PluginRequests {
     /** SVN state of the focused workspace. */
     'svn.state': { output: SvnState }
+    /** SSH settings of the focused remote workspace. */
+    'svn.hostConfig.get': { output: HostConfigInfo }
+    /** A target guessed from Orca's own SSH setup (slow: asks the orca CLI), or null. */
+    'svn.hostConfig.suggest': { output: { suggestion: string | null } }
+    /** Connects with these settings (not saved) and reports svn, the folder and helper tools on the VM. */
+    'svn.hostConfig.test': { input: SshSettings; output: HostProbeReport }
+    /** Saves the SSH settings of the focused remote workspace; answers with fresh state. */
+    'svn.hostConfig.set': { input: SshSettings; output: SvnState }
+    /** Forgets them. */
+    'svn.hostConfig.clear': { output: SvnState }
     'svn.update': { output: ActionResult }
     /** Commits exactly `files` (unversioned ones are added and missing ones `svn delete`d first, one commit). */
     'svn.commit': { input: { files: string[]; message: string }; output: ActionResult & { revision: number | null } }

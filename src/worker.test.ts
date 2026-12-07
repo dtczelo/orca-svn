@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { tempRepo } from './testRepo'
+import { loopback, shPath } from './loopback'
 import * as main from './worker'
 
 main.options.watchDelayMs = 150
@@ -70,14 +71,14 @@ test('worker: ignore to both .gitignore and svn:ignore', async () => {
   await assert.rejects(worker.request('svn.ignore', { files: ['debug.log'], target: 'nope' }), /Bad ignore target/)
 })
 
-test('worker: not a working copy, remote, no workspace', async () => {
+test('worker: not a working copy; a remote host without SSH settings', async () => {
   const { wc } = tempRepo()
   const notWc = join(wc, '..')
   let worker = await mountWorker(main, { host: host(notWc) })
   assert.equal(((await worker.request('svn.state')) as { status: string }).status, 'not-wc')
   await worker.deactivate()
-  worker = await mountWorker(main, { host: host(wc, 'ssh-1') })
-  assert.equal(((await worker.request('svn.state')) as { status: string }).status, 'remote')
+  worker = await mountWorker(main, { host: host(wc, 'ssh:ssh-1') })
+  assert.equal(((await worker.request('svn.state')) as { status: string }).status, 'needs-ssh-config')
   await worker.deactivate()
 })
 
@@ -229,5 +230,77 @@ test('worker: a slow commit reports waiting with what svn printed; hook refusals
   } finally {
     main.options.runner = saved
     main.options.commitWaitMs = savedWait
+  }
+})
+
+function remoteHost(path: string) {
+  return mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: `repo1::${path}`, branch: '', displayName: 'vm work', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'editor.open': { opened: true }
+    }
+  })
+}
+
+test('worker: remote workspace: SSH settings, read-only state over ssh, ssh errors', async () => {
+  const { wc } = tempRepo()
+  appendFileSync(join(wc, 'a.txt'), 'remote edit\n')
+  const path = shPath(wc)
+  const saved = { ...main.options }
+  main.options.sshTransport = loopback
+  main.options.suggestTarget = async (ref) => (ref.repoId === 'repo1' ? 'vm.example' : null)
+  main.options.sshAliases = async () => ['vm.example', 'other']
+  const h = remoteHost(path)
+  try {
+    const worker = await mountWorker(main, { host: h })
+    let s = (await worker.request('svn.state')) as { status: string; workspace: string; host?: unknown }
+    assert.equal(s.status, 'needs-ssh-config')
+    assert.equal(s.workspace, 'vm work')
+    assert.deepEqual(await worker.request('svn.hostConfig.get'), { workspace: 'vm work', folder: path, scope: 'repo', config: null, aliases: ['vm.example', 'other'] })
+    assert.deepEqual(await worker.request('svn.hostConfig.suggest'), { suggestion: 'vm.example' })
+    await assert.rejects(worker.request('svn.hostConfig.set', { target: '-oProxyCommand=calc' }), /cannot start with "-"/)
+    await assert.rejects(worker.request('svn.commit', { files: ['a.txt'], message: 'x' }), /Set up SSH access/)
+
+    const report = (await worker.request('svn.hostConfig.test', { target: 'vm.example' })) as { ok: boolean; message: string; lines: string[] }
+    assert.equal(report.ok, true, JSON.stringify(report))
+    assert.equal(report.message, 'Connection works.')
+
+    const ok = (await worker.request('svn.hostConfig.set', { target: 'vm.example', port: 22 })) as {
+      status: string
+      host: unknown
+      files: { path: string; status: string }[]
+      info: { revision: number }
+    }
+    assert.equal(ok.status, 'ok')
+    assert.deepEqual(ok.host, { kind: 'ssh', label: 'vm.example', readOnly: true })
+    assert.deepEqual(ok.files, [{ path: 'a.txt', status: 'modified' }])
+    assert.equal(ok.info.revision, 1)
+    assert.deepEqual(h.data().storage['targets.repo1'], { target: 'vm.example', port: 22 })
+
+    // Read-only for now: history works, write actions and diffs say so.
+    const graph = (await worker.request('svn.history')) as { revisions: { revision: number }[] }
+    assert.deepEqual(graph.revisions.map((r) => r.revision), [1])
+    await assert.rejects(worker.request('svn.commit', { files: ['a.txt'], message: 'x' }), /not available for remote workspaces yet/)
+    await assert.rejects(worker.request('svn.diff', { file: 'a.txt' }), /Opening diffs is not available/)
+    await assert.rejects(worker.request('svn.update'), /read-only/)
+
+    main.options.sshTransport = async () => ({ stdout: '', stderr: 'Host key verification failed.\r\n', code: 255 })
+    const bad = (await worker.request('svn.state')) as { status: string; errorKind: string; error: string; host: { label: string } }
+    assert.equal(bad.status, 'ssh-error')
+    assert.equal(bad.errorKind, 'ssh-hostkey')
+    assert.match(bad.error, /ssh vm\.example/)
+    assert.equal(bad.host.label, 'vm.example')
+
+    s = (await worker.request('svn.hostConfig.clear')) as { status: string; workspace: string }
+    assert.equal(s.status, 'needs-ssh-config')
+    assert.equal(h.data().storage['targets.repo1'], undefined)
+    await worker.deactivate()
+
+    const local = await mountWorker(main, { host: host(wc) })
+    await assert.rejects(local.request('svn.hostConfig.get'), /needs no SSH settings/)
+    await local.deactivate()
+  } finally {
+    Object.assign(main.options, saved)
   }
 })

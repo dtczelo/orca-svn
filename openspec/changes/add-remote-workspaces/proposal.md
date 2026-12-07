@@ -16,7 +16,7 @@ P0 spike findings: `docs/spike-ssh.md` on branch `spike/ssh`.
   `merge.ts`, `history.ts` take a `Host`; path checks take its path rules (posix paths work on
   Windows). The worker resolves a `Target` (workspace + host); caches, the watcher and the history
   cursor are keyed by host + path.
-- **P2** `SshHost` over the system ssh client (one script on stdin per call, `BatchMode`, no
+- **P2 (done)** `SshHost` over the system ssh client (one script on stdin per call, `BatchMode`, no
   shell on the desktop side), remote target configuration per workspace in the panel, connection
   test, read-only features (state, changes, behind, history, branches).
 - **P3** Remote write actions (update, add, revert, resolve, commit with heredoc message, ignore,
@@ -43,6 +43,9 @@ P0 spike findings: `docs/spike-ssh.md` on branch `spike/ssh`.
 
 - P1: new `src/host.ts`, `src/localHost.ts`; refactor of `svn.ts`, `project.ts`, `merge.ts`,
   `history.ts`, `worker.ts`, `watch.ts`. No manifest or capability change.
-- Later: new `src/ssh.ts`, panel configuration UI, protocol messages; `contributes.hooks` for
+- P2: new `src/ssh.ts`, `src/sshHost.ts`, `src/orcaCli.ts`; protocol: `needs-ssh-config` and
+  `ssh-error` states, `host` tag, `svn.hostConfig.*` requests; panel SSH settings form. SSH
+  settings live in the plugin's storage (`storage:own`, already granted). No manifest change.
+- Later: `contributes.hooks` for
   `editor.save.before` (new approval).
 - Depends on the fixes `fix-checkout-command-quoting` and `fix-svn-message-language`.
