@@ -23,6 +23,18 @@ When the focused workspace's working copy is on another machine (a paired Orca r
 - **WHEN** the user picks "New workspace" for a task branch of a remote working copy
 - **THEN** the plugin checks the branch out on the remote machine next to the working copy (Orca refuses terminals there) and says which folder to add as a project
 
+#### Scenario: Remote diffs
+- **WHEN** the user opens a diff (a changed file, a history revision or a merge request) in a remote workspace
+- **THEN** the plugin writes the .svndiff on the remote machine inside the workspace and opens it in the SVN Diff editor by workspace-relative path
+
+#### Scenario: Remote auto-refresh
+- **WHEN** files of a remote working copy change
+- **THEN** the panel refreshes within a couple of seconds when inotifywait is on the machine and the folder is not a network mount, and otherwise every 30 s; a dropped watch session falls back to polling and reconnects, and no watcher outlives its ssh session
+
+#### Scenario: "Path to svn" holds a folder
+- **WHEN** the path to svn in the SSH settings is a folder, such as the working copy
+- **THEN** saving refuses a path ending in "/", and the connection test names the field instead of reporting the workspace as not a working copy
+
 #### Scenario: ssh fails
 - **WHEN** ssh exits 255 (login refused, unknown host key, unreachable host)
 - **THEN** the panel shows what failed and how to fix it, with Retry and SSH settings, and never accepts a host key by itself

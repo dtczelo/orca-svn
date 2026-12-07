@@ -21,8 +21,10 @@ P0 spike findings: `docs/spike-ssh.md` on branch `spike/ssh`.
   test, read-only features (state, changes, behind, history, branches).
 - **P3 (done)** Remote write actions (update, add, revert, resolve, commit with its message in a
   private temp file, ignore, switch, task branches with the checkout run on the VM, merge requests).
-- **P4** Remote diffs in the SVN Diff editor (`editor.open` with a workspace-relative path) and
-  auto-refresh (inotify, polling, Orca events).
+- **P4 (done, but the save hook)** Remote diffs in the SVN Diff editor (`editor.open` with a
+  workspace-relative path) and auto-refresh: inotifywait over a long ssh session, polling every
+  30 s without it or on network mounts, Orca's `workspace.changed`. The `editor.save.before` hook
+  waits for a new approval.
 - **P5** Persistent ssh session and batched state reads.
 - **P6** Hardening, README, release.
 

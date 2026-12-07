@@ -23,8 +23,9 @@
 
 ## 4. P4 — Diffs and auto-refresh
 
-- [ ] 4.1 Remote `.svndiff` + `editor.open` (relative path)
-- [ ] 4.2 inotify watcher, polling fallback (network mounts), `workspace.changed` / `editor.save.before`
+- [x] 4.1 Remote `.svndiff` + `editor.open` (relative path)
+- [x] 4.2 inotify watcher, polling fallback (network mounts); `workspace.changed` already refreshes
+- [ ] 4.3 `editor.save.before` hook for an immediate refresh on save (manifest `contributes.hooks`: needs a new approval)
 
 ## 5. P5 — Performance
 
