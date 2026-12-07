@@ -187,6 +187,20 @@ test('real repo: .gitignore flags files and blocks adding them, with or without 
   }
 })
 
+test('real repo: the working-copy root is never git-ignored (svn:mergeinfo lands there)', { skip: !hasSvn() }, async () => {
+  const { wc } = tempRepo()
+  execFileSync('svn', ['propset', '-q', 'svn:mergeinfo', '/branches/x:2', '.'], { cwd: wc })
+  writeFileSync(join(wc, 'n.txt'), 'x')
+  const asked: string[][] = []
+  // An ignore check that matches everything, like git 2.7 with a blank CRLF line in .gitignore.
+  const files = await svn.status(svn.localHost(), wc, undefined, async (_cwd, paths) => (asked.push([...paths]), new Set(paths)))
+  assert.deepEqual(asked, [['n.txt']])
+  assert.deepEqual(files, [
+    { path: '.', status: 'modified' },
+    { path: 'n.txt', status: 'unversioned', ignored: true }
+  ])
+})
+
 test('hook refusals keep the hook output', () => {
   const e = svn.mapError('svn: E165001: Commit blocked by pre-commit hook (exit code 1) with output:\nNot allowed: ask a reviewer\n')
   assert.equal(e.kind, 'hook')

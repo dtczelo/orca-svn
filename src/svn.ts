@@ -158,7 +158,8 @@ export async function info(host: Host, cwd: string): Promise<SvnInfo> {
   return parseInfo(await svn(host, ['info', '--xml', '.'], cwd))
 }
 
-/** Changed files; those .gitignore matches are flagged `ignored`. */
+/** Changed files; those .gitignore matches are flagged `ignored`. The working-copy root (".", where
+ *  svn:mergeinfo lands) is never asked: some git versions match it against a blank CRLF line. */
 export async function status(
   host: Host,
   cwd: string,
@@ -166,7 +167,7 @@ export async function status(
   ignored: IgnoreCheck = host.gitIgnored
 ): Promise<SvnFile[]> {
   const files = parseStatus(await svn(host, ['status', '--xml', '.'], cwd, timeoutMs), cwd, host.path)
-  const hit = await ignored(cwd, files.map((f) => f.path))
+  const hit = await ignored(cwd, files.map((f) => f.path).filter((p) => p !== '.'))
   return hit.size ? files.map((f) => (hit.has(f.path) ? { ...f, ignored: true } : f)) : files
 }
 
