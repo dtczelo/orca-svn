@@ -6,7 +6,7 @@ workspaces (paired Orca runtimes reached through an SSH tunnel, or `ssh:` worksp
 (plugins cannot run on a paired runtime), and the host API gives no command execution or file
 access on a remote host, so the worker has to run svn on the VM itself, over SSH.
 
-P0 spike findings: `docs/spike-ssh.md` on branch `spike/ssh`.
+P0 spike findings: `docs/spike-ssh.md`.
 
 ## What Changes
 
