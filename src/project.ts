@@ -291,7 +291,15 @@ export function checkoutFolder(wcPath: string, branch: string, exists: (p: strin
   throw new svn.SvnError(`No free folder next to ${wcPath} for ${branch}.`, 'other')
 }
 
-/** The `svn checkout` line a person can paste into any shell (both arguments double-quoted). */
+/** Percent-encodes the characters a shell expands (or ends a quote with) inside double quotes;
+ *  svn decodes them, so the URL names the same branch. `%` stays: URLs already use it. */
+export function shellSafeUrl(url: string): string {
+  return url.replace(/[$`"!\\\r\n]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
+}
+
+/** The `svn checkout` line a person can paste into any shell (bash, PowerShell, cmd): both
+ *  arguments double-quoted. Without this a branch named `$(…)` or with a backtick would run a
+ *  command in the terminal. The URL is percent-encoded; a folder a shell would expand is refused. */
 export function checkoutCommand(url: string, folder: string): string {
-  return `svn checkout "${url}" "${folder}"`
+  return `svn checkout "${shellSafeUrl(url)}" ${svn.quoteArg(folder)}`
 }

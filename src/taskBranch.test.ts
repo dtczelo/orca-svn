@@ -28,7 +28,13 @@ test('checkoutFolder, checkoutCommand, switchBlockers', () => {
   assert.equal(project.checkoutFolder(join('/w', 'app'), 'fix-y', (p) => taken.has(p)), join('/w', 'app-fix-y'))
   assert.equal(project.checkoutFolder(join('/w', 'app'), 'fix-x', (p) => taken.has(p)), join('/w', 'app-fix-x-3'))
   assert.equal(project.checkoutCommand('file:///r/branches/a/fix-x', '/w/app-fix-x'), 'svn checkout "file:///r/branches/a/fix-x" "/w/app-fix-x"')
+  assert.equal(project.checkoutCommand('https://h/r%20x/branches/a/fix-x', 'C:\\w\\app-fix-x'), 'svn checkout "https://h/r%20x/branches/a/fix-x" "C:\\w\\app-fix-x"')
+  // Branch names come from the repository: shell syntax in them is percent-encoded, not run.
+  assert.equal(project.checkoutCommand('https://h/r/branches/$(id)`id`"x"!\\', '/w/a'), 'svn checkout "https://h/r/branches/%24(id)%60id%60%22x%22%21%5C" "/w/a"')
+  // A folder a shell would expand is refused.
+  for (const bad of ['/w/$HOME', '/w/a`id`', '/w/a"b', '/w/%PATH%', '/w/a\nb']) assert.throws(() => project.checkoutCommand('file:///r/b', bad), /safely/)
   assert.deepEqual(
+
     project.switchBlockers([
       { path: 'a', status: 'modified' },
       { path: 'n', status: 'unversioned' },
@@ -36,6 +42,24 @@ test('checkoutFolder, checkoutCommand, switchBlockers', () => {
     ]).map((f) => f.path),
     ['a', 'g']
   )
+})
+
+function hasSh(): boolean {
+  try {
+    execFileSync('sh', ['-c', 'true'], { stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('checkoutCommand: a POSIX shell gets the arguments verbatim and runs nothing', { skip: !hasSh() }, () => {
+  const url = 'https://h/r/branches/x$(touch pwned)`touch pwned2`"; touch pwned3; "'
+  const line = project.checkoutCommand(url, '/w/app x')
+  const argv = execFileSync('sh', ['-c', line.replace(/^svn checkout /, "printf '%s\\n' ")], { encoding: 'utf8' }).split('\n').filter(Boolean)
+  assert.deepEqual(argv, [project.shellSafeUrl(url), '/w/app x'])
+  assert.ok(!argv[0].includes('$') && !argv[0].includes('`') && !argv[0].includes('"'))
+  assert.equal(decodeURIComponent(argv[0]), url)
 })
 
 /** ^<prefix>/trunk/app (+ ^<prefix>/trunk/other) in a throwaway repo, checked out at app's trunk. */
