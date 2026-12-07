@@ -6,7 +6,7 @@ import { loadHistory, parseLayout, loadMore, type GraphInput, type LaneUrls } fr
 import type { FolderWatch, Host } from './host'
 import { localHost } from './localHost'
 import { normalizeConfig, readSshConfigHosts, sshTransport, type SshConfig, type SshTransport } from './ssh'
-import { probe, sshHost, type SshProbe } from './sshHost'
+import { POLL_MS, probe, sshHost, type SshProbe } from './sshHost'
 import { suggestTarget, type RemoteRef } from './orcaCli'
 import * as project from './project'
 import * as merge from './merge'
@@ -24,6 +24,8 @@ export const options: {
   suggestTarget: (ref: RemoteRef) => Promise<string | null>
   sshAliases: () => Promise<string[]>
   watchDelayMs: number
+  /** Refresh period of a remote workspace without inotify. */
+  sshPollMs: number
   statusTimeoutMs: number
   commitWaitMs: number
 } = {
@@ -32,6 +34,7 @@ export const options: {
   suggestTarget: (ref) => suggestTarget(ref),
   sshAliases: readSshConfigHosts,
   watchDelayMs: 750,
+  sshPollMs: POLL_MS,
   /** How long a commit may run before the panel shows it as waiting (on a hook, approval, network). */
   commitWaitMs: 4000,
   statusTimeoutMs: svn.DEFAULT_TIMEOUT_MS
@@ -86,7 +89,7 @@ async function savedConfig(orca: OrcaWorkerApi, ws: Focus): Promise<SshConfig | 
 async function hostFor(orca: OrcaWorkerApi, ws: Focus): Promise<Host | null> {
   if (!isRemote(ws)) return localHost(options.runner)
   const config = await savedConfig(orca, ws)
-  return config ? sshHost(config, options.sshTransport) : null
+  return config ? sshHost(config, options.sshTransport, { pollMs: options.sshPollMs }) : null
 }
 /** "Test connection" findings as the lines the panel shows; ok when svn and the folder are usable. */
 export function probeReport(p: SshProbe, folder: string): HostProbeReport {
@@ -218,7 +221,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return running
   }
 
-  /** Watch the focused local workspace when it is a working copy; no-op when already watched. */
+  /** Watch the focused workspace when it is a working copy (fs.watch here, inotifywait or polling
+   *  over ssh); no-op when already watched. */
   const retarget = async (state?: SvnState): Promise<void> => {
     let target: { host: Host; path: string } | null = null
     try {

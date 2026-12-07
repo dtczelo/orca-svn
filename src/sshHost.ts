@@ -3,10 +3,13 @@
 // one (write a temp file, run svn, remove the file) is still one round trip.
 import { posix } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { SvnError, type Host, type IgnoreCheck, type RunResult } from './host'
+import { SvnError, type FolderWatch, type Host, type IgnoreCheck, type RunResult } from './host'
 import {
   EXIT_NO_CWD,
   EXIT_TIMEOUT,
+  WATCH_ALIVE,
+  WATCH_INOTIFY,
+  WATCH_POLL,
   cdLine,
   configLabel,
   mapSshError,
@@ -15,6 +18,7 @@ import {
   sshTransport,
   stripLocaleWarnings,
   svnLine,
+  watchBody,
   withFile,
   type SshConfig,
   type SshTransport
@@ -24,9 +28,18 @@ import {
 const SSH_GRACE_MS = 20_000
 const SHORT_MS = 30_000
 
+/** Refresh period when inotify is not available on the VM (or the folder is a network mount). */
+export const POLL_MS = 30_000
+/** Backoff before reconnecting a dropped watch session: 5 s, 10 s, 20 s… up to a minute. */
+export const watchRetryMs = (n: number) => Math.min(60_000, 5_000 * 2 ** Math.max(0, n - 1))
+
 const reEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-export function sshHost(config: SshConfig, transport: SshTransport = sshTransport): Host & { readonly config: SshConfig; readonly label: string } {
+export function sshHost(
+  config: SshConfig,
+  transport: SshTransport = sshTransport,
+  opts: { pollMs?: number } = {}
+): Host & { readonly config: SshConfig; readonly label: string } {
   const label = configLabel(config)
   const svnBin = config.svn || 'svn'
 
@@ -110,12 +123,104 @@ export function sshHost(config: SshConfig, transport: SshTransport = sshTranspor
       ].join('\n')
       await exec(body)
     },
-    // Remote change notifications come in P4 (inotifywait, polling); until then Orca's own
-    // workspace events and the panel's Refresh drive updates.
-    watch(dir) {
-      return { path: dir, close() {} }
+    watch(dir, onChange, onError, delayMs) {
+      return watchRemote(transport, config, dir, onChange, onError, delayMs, opts.pollMs ?? POLL_MS)
     }
   }
+}
+
+
+/** inotifywait over a long ssh session (each event line, debounced, calls onChange); polling every
+ *  pollMs when inotify is not usable there or while the session is down, with reconnects backing
+ *  off. onError only when the folder is gone. */
+export function watchRemote(
+  transport: SshTransport,
+  config: SshConfig,
+  dir: string,
+  onChange: () => void,
+  onError: (err: Error) => void,
+  delayMs: number,
+  pollMs: number
+): FolderWatch {
+  let closed = false
+  let ctrl: AbortController | null = null
+  let debounce: ReturnType<typeof setTimeout> | undefined
+  let poll: ReturnType<typeof setInterval> | undefined
+  let retry: ReturnType<typeof setTimeout> | undefined
+  /** Dropped sessions in a row; a reconnect after one refreshes, since events were missed. */
+  let drops = 0
+  const fire = () => {
+    if (debounce) clearTimeout(debounce)
+    debounce = setTimeout(() => {
+      debounce = undefined
+      if (!closed) onChange()
+    }, delayMs)
+  }
+  const startPoll = () => {
+    if (poll || closed) return
+    poll = setInterval(() => !closed && onChange(), pollMs)
+    poll.unref?.()
+  }
+  const stopPoll = () => {
+    if (poll) clearInterval(poll)
+    poll = undefined
+  }
+  const connect = () => {
+    if (closed) return
+    retry = undefined
+    const session = new AbortController()
+    ctrl = session
+    let mode: 'inotify' | 'poll' | null = null
+    let buf = ''
+    const onOutput = (text: string) => {
+      if (closed || ctrl !== session) return
+      const lines = (buf + text).split('\n')
+      buf = lines.pop() ?? ''
+      for (const raw of lines) {
+        const line = raw.trim()
+        if (!line || line === WATCH_ALIVE) continue
+        if (line === WATCH_INOTIFY) {
+          mode = 'inotify'
+          stopPoll()
+          if (drops > 0) fire()
+          drops = 0
+        } else if (line.startsWith(WATCH_POLL)) {
+          mode = 'poll'
+          startPoll()
+        } else if (mode === 'inotify') fire()
+      }
+    }
+    const ended = (code: number) => {
+      if (closed || ctrl !== session) return
+      ctrl = null
+      if (code === EXIT_NO_CWD) {
+        close()
+        onError(new Error(`${dir} does not exist on ${configLabel(config)}.`))
+        return
+      }
+      startPoll()
+      // No inotify there: polling it is, no reconnect.
+      if (mode === 'poll') return
+      drops++
+      retry = setTimeout(connect, watchRetryMs(drops))
+      retry.unref?.()
+    }
+    transport(config, script(watchBody(dir)), 0, onOutput, session.signal).then(
+      (r) => ended(r.code),
+      () => ended(-1)
+    )
+  }
+  const close = () => {
+    if (closed) return
+    closed = true
+    if (debounce) clearTimeout(debounce)
+    if (retry) clearTimeout(retry)
+    stopPoll()
+    ctrl?.abort()
+    ctrl = null
+  }
+  connect()
+  return { path: dir, close }
 }
 
 /** What "Test connection" found on the machine. */

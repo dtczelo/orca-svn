@@ -16,7 +16,15 @@ export type SshConfig = { target: string; port?: number; svn?: string }
 
 /** Runs `script` with `/bin/sh -s` on the configured machine. Resolves with the script's exit code,
  *  255 when ssh itself failed; rejects only when ssh cannot start or the local timeout fires. */
-export type SshTransport = (config: SshConfig, script: string, timeoutMs: number, onOutput?: (text: string) => void) => Promise<RunResult>
+/** Runs `script` on the VM. timeoutMs <= 0 means no limit (a watch session); aborting `signal`
+ *  kills ssh and resolves with whatever ran. */
+export type SshTransport = (
+  config: SshConfig,
+  script: string,
+  timeoutMs: number,
+  onOutput?: (text: string) => void,
+  signal?: AbortSignal
+) => Promise<RunResult>
 
 /** Single-quotes a value for POSIX sh: the only way a value may enter a script. */
 export const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
@@ -89,11 +97,11 @@ export function sshEnv(env: NodeJS.ProcessEnv = process.env, platform = process.
 }
 
 /** The default transport: the system OpenSSH client, no local shell. */
-export const sshTransport: SshTransport = (config, script, timeoutMs, onOutput) =>
+export const sshTransport: SshTransport = (config, script, timeoutMs, onOutput, signal) =>
   new Promise((done, fail) => {
     const bin = sshBinary()
     const child = spawn(bin, sshArgs(config), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv() })
-    collect(child, script, timeoutMs, onOutput, done, fail, bin)
+    collect(child, script, timeoutMs, onOutput, done, fail, bin, signal)
   })
 
 /** Wires a spawned script runner (ssh, or `sh -s` in tests) to a RunResult. */
@@ -104,7 +112,8 @@ export function collect(
   onOutput: ((text: string) => void) | undefined,
   done: (r: RunResult) => void,
   fail: (e: Error) => void,
-  bin: string
+  bin: string,
+  signal?: AbortSignal
 ): void {
   const out: Buffer[] = []
   const err: Buffer[] = []
@@ -112,10 +121,16 @@ export function collect(
   const liveErr = new StringDecoder('utf8')
   let timedOut = false
   let settled = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    child.kill()
-  }, timeoutMs)
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true
+          child.kill()
+        }, timeoutMs)
+      : undefined
+  const abort = () => child.kill()
+  if (signal?.aborted) abort()
+  else signal?.addEventListener('abort', abort, { once: true })
   child.stdout?.on('data', (d: Buffer) => {
     out.push(d)
     if (onOutput) onOutput(liveOut.write(d))
@@ -126,6 +141,7 @@ export function collect(
   })
   child.on('error', (e: NodeJS.ErrnoException) => {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
     if (settled) return
     settled = true
     fail(
@@ -136,6 +152,7 @@ export function collect(
   })
   child.on('close', (code) => {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
     if (settled) return
     settled = true
     if (timedOut) return fail(new SvnError(`The remote command timed out after ${Math.round(timeoutMs / 1000)} s.`, 'timeout'))
@@ -228,5 +245,31 @@ export function withFile(text: string, body: string): string {
     `trap 'rm -f "$f"' EXIT`,
     `printf '%s' ${shq(text)} > "$f" || exit 96`,
     body
+  ].join('\n')
+}
+
+/** First line of a watch session: inotify events follow, one line each. */
+export const WATCH_INOTIFY = 'orca-svn-watch: inotify'
+/** First line when inotify cannot be used ("orca-svn-watch: poll <why>"): the session ends and the caller polls. */
+export const WATCH_POLL = 'orca-svn-watch: poll'
+/** Heartbeat: writing it fails once ssh is gone, which ends the session and inotifywait with it. */
+export const WATCH_ALIVE = 'orca-svn-watch: alive'
+/** File systems where inotify misses edits made from another machine (a mount of another VM's
+ *  working copy, for instance); `stat -f -c %T` names. */
+const NETWORK_FS = ['nfs*', 'cifs', 'smb*', 'fuse*', '9p', 'v9fs', 'ceph', 'gluster*', 'afs', 'coda', 'ncpfs', 'davfs*', 'lustre', 'gpfs']
+
+/** A long-running watch of `dir`: prints WATCH_INOTIFY then a line per file event outside
+ *  .svn/ and .orca-svn-diffs/, or WATCH_POLL and exits when inotifywait is missing or the folder
+ *  is on a network file system. */
+export function watchBody(dir: string, heartbeatS = 30): string {
+  return [
+    cdLine(dir),
+    `case "$(stat -f -c %T . 2>/dev/null)" in ${NETWORK_FS.join('|')}) echo '${WATCH_POLL} network-fs'; exit 0 ;; esac`,
+    `command -v inotifywait >/dev/null 2>&1 || { echo '${WATCH_POLL} no-inotifywait'; exit 0; }`,
+    `inotifywait -m -r -q -e modify,create,delete,move --exclude '(^|/)\\.(svn|orca-svn-diffs)(/|$)' --format x . &`,
+    'w=$!',
+    `trap 'kill "$w" 2>/dev/null' EXIT HUP INT TERM PIPE`,
+    `echo '${WATCH_INOTIFY}'`,
+    `while kill -0 "$w" 2>/dev/null; do sleep ${Math.max(1, Math.floor(heartbeatS))}; echo '${WATCH_ALIVE}' || break; done`
   ].join('\n')
 }

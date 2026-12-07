@@ -4,9 +4,9 @@ import { appendFileSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import type { SshTransport } from './ssh'
+import { shq, type SshTransport } from './ssh'
 import { hasSh, loopback, scripts, shPath } from './loopback'
-import { probe, sshHost } from './sshHost'
+import { probe, sshHost, watchRemote, watchRetryMs } from './sshHost'
 import * as svn from './svn'
 import { hasSvn, tempRepo } from './testRepo'
 
@@ -107,3 +107,105 @@ function hasGit(): boolean {
     return false
   }
 }
+
+// ---------- watch ----------
+const vm = { target: 'vm' }
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+async function until(cond: () => boolean, ms = 8000): Promise<void> {
+  const end = Date.now() + ms
+  while (!cond()) {
+    if (Date.now() > end) throw new Error('timed out waiting')
+    await wait(25)
+  }
+}
+const noError = (err: Error) => {
+  throw err
+}
+
+test('watch: inotify lines are debounced into one refresh; close aborts the session', async () => {
+  let signal: AbortSignal | undefined
+  const t: SshTransport = (_c, _s, timeoutMs, out, sig) => {
+    assert.equal(timeoutMs, 0)
+    signal = sig
+    out?.('orca-svn-watch: inotify\nx\nx\n')
+    setTimeout(() => out?.('x\norca-svn-watch: alive\n'), 10)
+    return new Promise((done) => sig?.addEventListener('abort', () => done({ stdout: '', stderr: '', code: 143 })))
+  }
+  let n = 0
+  const w = watchRemote(t, vm, '/srv/wc', () => n++, noError, 60, 20)
+  await until(() => n === 1)
+  await wait(150)
+  assert.equal(n, 1)
+  w.close()
+  assert.equal(signal?.aborted, true)
+})
+
+test('watch: without inotifywait on the VM it polls, and does not reconnect', async () => {
+  let calls = 0
+  const t: SshTransport = async (_c, _s, _m, out) => {
+    calls++
+    out?.('orca-svn-watch: poll no-inotifywait\n')
+    return { stdout: '', stderr: '', code: 0 }
+  }
+  let n = 0
+  const w = watchRemote(t, vm, '/srv/wc', () => n++, noError, 10, 20)
+  await until(() => n >= 3)
+  w.close()
+  const seen = n
+  await wait(80)
+  assert.equal(n, seen)
+  assert.equal(calls, 1)
+})
+
+test('watch: a dropped session polls until it reconnects, with backoff', async () => {
+  let calls = 0
+  const t: SshTransport = async () => {
+    calls++
+    return { stdout: '', stderr: 'Connection reset by peer\r\n', code: 255 }
+  }
+  let n = 0
+  const w = watchRemote(t, vm, '/srv/wc', () => n++, noError, 10, 20)
+  await until(() => n >= 2)
+  assert.equal(calls, 1)
+  w.close()
+  assert.deepEqual([1, 2, 3, 4, 5].map(watchRetryMs), [5000, 10000, 20000, 40000, 60000])
+})
+
+test('watch: a missing folder is an error, not polling', async () => {
+  const t: SshTransport = async () => ({ stdout: '', stderr: 'No such folder: /gone', code: 97 })
+  const err = await new Promise<Error>((resolve) =>
+    watchRemote(t, vm, '/gone', () => {
+      throw new Error('no refresh expected')
+    }, resolve, 10, 20)
+  )
+  assert.match(err.message, /\/gone does not exist on vm/)
+})
+
+const FAKE_INOTIFYWAIT = [
+  '#!/bin/sh',
+  '# Test stand-in: one line per "trigger" file, for 5 s at most.',
+  'i=0',
+  'while [ $i -lt 50 ]; do',
+  '  if [ -e trigger ]; then rm -f trigger; echo x; fi',
+  '  i=$((i+1)); sleep 0.1',
+  'done',
+  ''
+].join('\n')
+
+test('watch: the real watch script over the loopback, with a stand-in inotifywait', { skip: !hasSh() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-svn-watch-'))
+  const bin = mkdtempSync(join(tmpdir(), 'orca-svn-bin-'))
+  writeFileSync(join(bin, 'inotifywait'), FAKE_INOTIFYWAIT, { mode: 0o755 })
+  let up = false
+  const t: SshTransport = (c, s, ms, out, sig) =>
+    loopback(c, `PATH=${shq(shPath(bin))}:$PATH; export PATH\n${s}`, ms, (text) => {
+      if (text.includes('orca-svn-watch: inotify')) up = true
+      out?.(text)
+    }, sig)
+  let n = 0
+  const w = watchRemote(t, vm, shPath(dir), () => n++, noError, 50, 60_000)
+  await until(() => up)
+  writeFileSync(join(dir, 'trigger'), '')
+  await until(() => n === 1)
+  w.close()
+})
