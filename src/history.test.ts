@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -99,4 +99,32 @@ test('loadHistory reports svn errors instead of an empty graph', async () => {
     return { code: 1, stdout: '', stderr: "svn: E215004: No more credentials or we tried too many times.\nAuthentication failed\n" }
   }
   await assert.rejects(loadHistory(localHost(run), '/wc'), /login|credentials|Authentication/i)
+})
+
+test('saveDiff never writes through a symbolic link (one committed in the repository)', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'orca-svn-link-'))
+  const elsewhere = mkdtempSync(join(tmpdir(), 'orca-svn-elsewhere-'))
+  writeFileSync(join(elsewhere, 'keep.svndiff'), 'precious')
+  // A versioned .orca-svn-diffs that links to another folder (a junction on Windows).
+  const dir = join(ws, '.orca-svn-diffs')
+  symlinkSync(elsewhere, dir, 'junction')
+  await assert.rejects(saveDiff(localHost(), dir, 'wc-a.svndiff', 'x'), /symbolic link/)
+  assert.deepEqual(readdirSync(elsewhere), ['keep.svndiff'])
+  // A versioned .svndiff that links to another file (file links need extra rights on Windows).
+  const real = join(ws, 'real')
+  mkdirSync(real)
+  const victim = join(elsewhere, 'victim.txt')
+  writeFileSync(victim, 'precious')
+  let canLink = true
+  try {
+    symlinkSync(victim, join(real, 'wc-a.svndiff'), 'file')
+  } catch {
+    canLink = false
+  }
+  if (canLink) {
+    await assert.rejects(saveDiff(localHost(), real, 'wc-a.svndiff', 'x'), /symbolic link/)
+    assert.equal(readFileSync(victim, 'utf8'), 'precious')
+  }
+  // A plain folder still works.
+  assert.equal(await saveDiff(localHost(), join(ws, 'plain'), 'wc-a.svndiff', 'x'), join(ws, 'plain', 'wc-a.svndiff'))
 })
