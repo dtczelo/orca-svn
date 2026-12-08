@@ -76,6 +76,9 @@ test('sshArgs: batch mode, no forwarding, "--" before the target, a constant rem
   assert.ok(args.includes('BatchMode=yes'))
   assert.ok(args.includes('ForwardAgent=no'))
   assert.ok(!args.some((a) => /StrictHostKeyChecking/i.test(a)))
+  // No ssh escape character: a "~." line in a commit message stays text.
+  assert.equal(args[args.indexOf('-e') + 1], 'none')
+  assert.throws(() => ssh.shq('a\0b'), /NUL/)
   assert.deepEqual(args.slice(-5), ['-p', '2222', '--', 'u@vm', '/bin/sh -s'])
 })
 

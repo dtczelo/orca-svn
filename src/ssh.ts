@@ -26,8 +26,12 @@ export type SshTransport = (
   signal?: AbortSignal
 ) => Promise<RunResult>
 
-/** Single-quotes a value for POSIX sh: the only way a value may enter a script. */
-export const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
+/** Single-quotes a value for POSIX sh: the only way a value may enter a script. sh cannot carry
+ *  a NUL at all, so a value with one is refused rather than silently cut. */
+export const shq = (s: string): string => {
+  if (s.includes('\0')) throw new SvnError('A value with a NUL character cannot be sent to the remote machine.', 'other')
+  return `'${s.replace(/'/g, `'\\''`)}'`
+}
 
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x1f\x7f]/
@@ -65,6 +69,8 @@ export const configLabel = (c: SshConfig) => (c.port && c.port !== 22 ? `${c.tar
 export function sshArgs(config: SshConfig): string[] {
   return [
     '-T',
+    // No escape character: the scripts on stdin carry user text, and a line "~." must stay text.
+    '-e', 'none',
     '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=10',
     '-o', 'ServerAliveInterval=15',

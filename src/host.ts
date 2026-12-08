@@ -47,6 +47,8 @@ export interface Host {
   /** Appends to a UTF-8 file, creating it. */
   appendText(file: string, text: string): Promise<void>
   exists(file: string): Promise<boolean>
+  /** True when `path` is a symbolic link (not followed); false when it is missing. */
+  isLink(path: string): Promise<boolean>
   /** Deletes all but the `keep` newest files of `dir` whose name ends with one of `suffixes`. */
   pruneNewest(dir: string, suffixes: readonly string[], keep: number): Promise<void>
   /** Calls `onChange` once per burst of changes under `dir` (svn metadata ignored). */

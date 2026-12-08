@@ -77,6 +77,9 @@ test('newBranchPath and name checks', () => {
   assert.throws(() => project.newBranchPath({ prefix: '', project: 'clinicsys' }, 'a b'))
   assert.equal(project.normalizeRepoPath('^/branches/clinicsys/'), '/branches/clinicsys')
   assert.equal(project.normalizeRepoPath('^/branches/../trunk'), null)
+  assert.equal(project.normalizeRepoPath('^/branches/my project'), '/branches/my project')
+  for (const bad of ['^/branches/%2e%2e/trunk', '^/branches/x@1', '^/branches/x?y', '^/branches/x#y', '^/branches/a\nb', 'C:/x', '^/a\\b', '/' + 'x'.repeat(600)])
+    assert.equal(project.normalizeRepoPath(bad), null, JSON.stringify(bad))
 })
 
 test('readConfig: branchesPath override from .orca-svn.json', async () => {

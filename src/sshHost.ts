@@ -115,6 +115,9 @@ export function sshHost(
     async exists(file) {
       return (await exec(`[ -e ${shq(file)} ] || [ -L ${shq(file)} ]`)).code === 0
     },
+    async isLink(path) {
+      return (await exec(`[ -L ${shq(path)} ]`)).code === 0
+    },
     async pruneNewest(dir, suffixes, keep) {
       const names = `^[A-Za-z0-9_.-]+(${suffixes.map(reEscape).join('|')})$`
       const body = [

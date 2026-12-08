@@ -34,6 +34,11 @@ test('checkoutFolder, checkoutCommand, switchBlockers', async () => {
   for (const bad of ['/w/$HOME', '/w/a`id`', '/w/a"b', '/w/%PATH%', '/w/a\nb']) assert.throws(() => project.checkoutCommand('file:///r/b', bad), /safely/)
   // A remote working copy uses its own (posix) path rules.
   assert.equal(await project.checkoutFolder('/home/u/app/', 'fix-y', () => false, posix), '/home/u/app-fix-y')
+  // The branch name stays one folder-name segment: no separators, no leading dots, no shell syntax.
+  assert.equal(await project.checkoutFolder('/home/u/app', '../../etc/x', () => false, posix), '/home/u/app-etc-x')
+  assert.equal(await project.checkoutFolder('/home/u/app', 'a/b\\c $(id)`x`', () => false, posix), '/home/u/app-a-b-c-id-x')
+  assert.equal(await project.checkoutFolder('/home/u/app', 'fix-été', () => false, posix), '/home/u/app-fix-été')
+  await assert.rejects(project.checkoutFolder('/home/u/app', '../..', () => false, posix), /No usable folder name/)
   assert.deepEqual(
 
     project.switchBlockers([

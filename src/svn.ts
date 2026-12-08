@@ -360,6 +360,10 @@ export function diffDir(workspace: string, wcRoot: string, p: PlatformPath = nod
 export async function saveDiff(host: Host, dir: string, name: string, text: string): Promise<string> {
   if (!/^[\w.-]+\.svndiff$/.test(name) || name.startsWith('.')) throw new SvnError(`Bad diff file name: ${name}`, 'other')
   const file = host.path.join(dir, name)
+  // A symbolic link committed in the repository (.orca-svn-diffs, or a .svndiff in it) would make
+  // this write, and the pruning, land on any file the user can write.
+  for (const p of [dir, file])
+    if (await host.isLink(p)) throw new SvnError(`${p} is a symbolic link: diffs are never written through links. Remove it to open diffs.`, 'other')
   await host.writeText(file, text)
   await host.pruneNewest(dir, ['.diff', '.svndiff'], KEEP_DIFFS)
   return file

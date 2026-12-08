@@ -113,10 +113,14 @@ export async function readConfig(host: Host, dirs: readonly (string | undefined)
   return {}
 }
 
-/** "^/branches/x/" → "/branches/x"; null for anything that is not a plain repository path. */
+/** "^/branches/x/" → "/branches/x"; null for anything that is not a plain repository path: no
+ *  `.`/`..` segments, backslashes or drive colons, no `%` (an encoded `..`), `@` (a peg revision),
+ *  `?`, `#` or control characters, at most 512 characters. */
 export function normalizeRepoPath(p: string): string | null {
+  if (p.length > 512) return null
   const segs = p.trim().replace(/^\^/, '').split('/').filter(Boolean)
-  if (!segs.length || segs.some((s) => s === '..' || s === '.' || /[\\:]/.test(s))) return null
+  // eslint-disable-next-line no-control-regex
+  if (!segs.length || segs.some((s) => s === '..' || s === '.' || /[\\:%@?#\x00-\x1f\x7f]/.test(s))) return null
   return '/' + segs.join('/')
 }
 
@@ -284,7 +288,10 @@ export async function checkoutFolder(
   exists: (p: string) => boolean | Promise<boolean>,
   p: PlatformPath = nodePath
 ): Promise<string> {
-  const base = p.join(p.dirname(wcPath), `${p.basename(wcPath.replace(/[\/]+$/, ''))}-${branch}`)
+  // The branch name comes from the repository: keep it to one plain folder-name segment.
+  const safe = branch.replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^[.-]+|-+$/g, '')
+  if (!safe) throw new svn.SvnError(`No usable folder name for branch ${JSON.stringify(branch)}.`, 'other')
+  const base = p.join(p.dirname(wcPath), `${p.basename(wcPath.replace(/[\/]+$/, ''))}-${safe}`)
   if (!(await exists(base))) return base
   for (let i = 2; i < 100; i++) if (!(await exists(`${base}-${i}`))) return `${base}-${i}`
   throw new svn.SvnError(`No free folder next to ${wcPath} for ${branch}.`, 'other')

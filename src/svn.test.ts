@@ -220,3 +220,16 @@ test('real repo: a French locale still gives English svn output', { skip: !hasSv
     else process.env[k] = v
   }
 })
+
+test('saveDiff: never writes through a symbolic link (a link committed in the repository)', { skip: !hasSvn() }, async () => {
+  const { wc } = tempRepo()
+  const real = svn.localHost()
+  const linked = (bad: string) => ({ ...real, isLink: async (p: string) => p === bad })
+  const dir = join(wc, '.orca-svn-diffs')
+  const file = join(dir, 'wc-a.svndiff')
+  await assert.rejects(svn.saveDiff(linked(dir), dir, 'wc-a.svndiff', 'x'), /symbolic link/)
+  await assert.rejects(svn.saveDiff(linked(file), dir, 'wc-a.svndiff', 'x'), /symbolic link/)
+  assert.equal(existsSync(file), false)
+  assert.equal(await svn.saveDiff(real, dir, 'wc-a.svndiff', 'x'), file)
+  assert.equal(await real.isLink(file), false)
+})

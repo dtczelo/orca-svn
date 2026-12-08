@@ -2,7 +2,7 @@
 // through node:fs, changes through fs.watch.
 import { execFile } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as nodePath from 'node:path'
 import { SvnError, type Host, type IgnoreCheck, type SvnRunner } from './host'
@@ -135,6 +135,13 @@ export function localHost(run: SvnRunner = defaultRunner, ignored: IgnoreCheck =
     },
     async exists(file) {
       return existsSync(file)
+    },
+    async isLink(path) {
+      try {
+        return (await lstat(path)).isSymbolicLink()
+      } catch {
+        return false
+      }
     },
     async pruneNewest(dir, suffixes, keep) {
       const names = (await readdir(dir)).filter((f) => suffixes.some((s) => f.endsWith(s)))
