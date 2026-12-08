@@ -1,6 +1,6 @@
 // Runs the svn CLI (no shell, always --non-interactive) and parses its XML output.
 import { execFile } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { FileStatus, SvnInfo, SvnFile } from './protocol'
@@ -451,11 +451,24 @@ export function diffDir(workspace: string, wcRoot: string): string {
   return resolve(workspace) === resolve(wcRoot || workspace) ? join(workspace, DIFF_DIR) : join(workspace, LOCAL_DIFF_DIR)
 }
 
+/** True when `p` is a symbolic link (or a Windows junction), not followed; false when missing. */
+function isLink(p: string): boolean {
+  try {
+    return lstatSync(p).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 /** Writes `text` to <dir>/<name>, keeps the newest KEEP_DIFFS, returns the path. */
 export function saveDiff(dir: string, name: string, text: string): string {
   if (!/^[\w.-]+\.svndiff$/.test(name) || name.startsWith('.')) throw new SvnError(`Bad diff file name: ${name}`, 'other')
-  mkdirSync(dir, { recursive: true })
   const file = join(dir, name)
+  // A symbolic link committed in the repository (.orca-svn-diffs, or a .svndiff in it) would make
+  // this write, and the pruning below, land on any file the user can write.
+  for (const p of [dir, file])
+    if (isLink(p)) throw new SvnError(`${p} is a symbolic link: diffs are never written through links. Remove it to open diffs.`, 'other')
+  mkdirSync(dir, { recursive: true })
   writeFileSync(file, text, 'utf8')
   const old = readdirSync(dir)
     .filter((f) => f.endsWith('.diff') || f.endsWith('.svndiff'))
