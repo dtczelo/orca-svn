@@ -279,10 +279,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!host) throw invalid('Set up SSH access for this remote workspace first.')
     return { ...ws, host }
   }
-  /** The focused workspace for an action that remote workspaces do not support yet. */
-  const localTarget = async (what: string): Promise<Target> => {
+  /** The focused workspace for an action remote workspaces cannot have (Orca refuses terminals
+   *  there); `instead` says what to use. */
+  const localTarget = async (what: string, instead: string): Promise<Target> => {
     const ws = await target()
-    if (ws.host.kind !== 'local') throw invalid(`${what} is not available for remote workspaces yet.`)
+    if (ws.host.kind !== 'local') throw invalid(`${what} is not available for remote workspaces: Orca does not open terminals there. ${instead}`)
     return ws
   }
 
@@ -421,7 +422,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const openTerminal = async (title: string, command: string) => {
-    const ws = await localTarget('Opening svn in a terminal')
+    const ws = await localTarget('svn log in a terminal', 'The SVN History panel shows the log.')
     return orca.host.call('terminal.create', { workspaceId: ws.workspaceId, title, command })
   }
   /** Saves `content` as a .svndiff file and opens it in an SVN Diff editor tab. */

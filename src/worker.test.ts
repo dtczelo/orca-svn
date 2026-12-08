@@ -408,3 +408,16 @@ test('worker: a save in a remote workspace refreshes it, and never holds the sav
     Object.assign(main.options, saved)
   }
 })
+
+test('worker: svn log in a terminal points remote workspaces to the SVN History panel', async () => {
+  const { wc } = tempRepo()
+  const saved = { ...main.options }
+  main.options.sshTransport = loopback
+  try {
+    const worker = await mountWorker(main, { host: remoteHost(shPath(wc), { 'targets.repo1': { target: 'vm' } }) })
+    await assert.rejects(worker.request('svn.log'), /Orca does not open terminals there\. The SVN History panel shows the log\./)
+    await worker.deactivate()
+  } finally {
+    Object.assign(main.options, saved)
+  }
+})
