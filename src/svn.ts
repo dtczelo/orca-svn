@@ -260,7 +260,9 @@ export async function status(
   ignored: IgnoreCheck = gitIgnored
 ): Promise<SvnFile[]> {
   const files = parseStatus(await svn(run, ['status', '--xml', '.'], cwd, timeoutMs), cwd)
-  const hit = await ignored(cwd, files.map((f) => f.path))
+  // The root itself (svn:mergeinfo after a merge) is never git-ignored: some git versions match "."
+  // against a blank line of a CRLF .gitignore, which hid the root from Select all.
+  const hit = await ignored(cwd, files.map((f) => f.path).filter((p) => p !== '.'))
   return hit.size ? files.map((f) => (hit.has(f.path) ? { ...f, ignored: true } : f)) : files
 }
 
