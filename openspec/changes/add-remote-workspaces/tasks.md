@@ -34,5 +34,7 @@
 
 ## 6. P6 — Hardening and release
 
-- [ ] 6.1 Security review of `ssh.ts`; harden `normalizeRepoPath`
-- [ ] 6.2 README (VM prerequisites), changelog, version
+- [x] 6.1 Security review of `ssh.ts`, `sshSession.ts`, `sshHost.ts`; harden `normalizeRepoPath`, `checkoutFolder`, diff writes (no symbolic links)
+- [x] 6.2 README: Remote workspaces (setup, differences, security, remote machine requirements)
+- [x] 6.3 SVN: Show log on a remote workspace points to the SVN History panel
+- [ ] 6.4 Version and release notes: left to the maintainer's release process

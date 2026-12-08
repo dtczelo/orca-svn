@@ -26,7 +26,8 @@ P0 spike findings: `docs/spike-ssh.md`.
   on network mounts, Orca's `workspace.changed`, and the `editor.save.before` hook.
 - **P5 (done)** Persistent ssh sessions (no ControlMaster on Win32-OpenSSH): a warm round trip
   drops from ~300 ms to ~7 ms; batching the state reads is not worth it after that.
-- **P6** Hardening, README, release.
+- **P6 (done, but the release)** Security review and hardening, README. The version and release
+  notes are left to the maintainer's release process.
 
 ## Out of scope
 

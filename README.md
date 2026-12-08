@@ -21,6 +21,7 @@ See a working copy's changes, then update, commit, revert, add, resolve and diff
 <a href="#history">History</a> ·
 <a href="#diffs">Diffs</a> ·
 <a href="#task-branches">Task branches</a> ·
+<a href="#remote-workspaces">Remote workspaces</a> ·
 <a href="#requirements">Requirements</a> ·
 <a href="#develop">Develop</a>
 </p>
@@ -122,12 +123,51 @@ Branches come from the same project scoping as the switcher (`^/trunk/<p>` ↔ `
 `^/branches/<p>-<name>`, `branchesPath` override, and plain `<prefix>/trunk` layouts). Merge requests are local;
 `MergeRequestRemote` in `src/merge.ts` is the seam for a future Assembla backend (not built).
 
+## Remote workspaces
+
+When a workspace's working copy is on another machine (an Orca SSH workspace, or a workspace of a paired
+Orca server), the plugin runs `svn` on that machine over SSH, with your own SSH setup.
+
+1. Focus the workspace. The panel asks for **SSH access**: a `Host` from `~/.ssh/config` or `user@host`, a port,
+   and optionally the path to the svn program there (empty: `svn` from PATH). The plugin suggests the host Orca
+   itself uses to reach that workspace.
+2. **Test connection** reports the remote svn version, the working-copy root, the helper tools found and how the
+   panel will refresh. **Save** keeps the settings per repository of the Orca server (or per Orca SSH host).
+3. The whole panel then works as for a local working copy, with an **SSH · host** badge: changes, commit,
+   update, revert, add, resolve, ignore, switch, task branches, merge requests, SVN History and diffs.
+
+Differences from a local working copy:
+
+- Orca opens no terminals in a remote workspace, so **SVN: Show log** points to the SVN History panel, and
+  **New workspace** for a task branch runs `svn checkout` on the remote machine, next to the working copy. Add
+  that folder to Orca as a project on the same host.
+- Refresh: on file changes when `inotifywait` is on the remote machine. Otherwise, and on network mounts where
+  edits made from other machines raise no events, every 30 s. Saving a file in Orca also refreshes it.
+
+Security:
+
+- Key authentication only. ssh runs in batch mode, so it never prompts, and the plugin stores no password.
+- The host key must already be known: connect once with `ssh <host>` from a terminal. The plugin never accepts
+  or changes host keys, and never forwards your agent.
+- Every operation is a fixed `/bin/sh -s` with the script on stdin, and every value is quoted. Up to three
+  sessions per host stay open while you work, and each closes after 2 minutes unused.
+
+Requirements on the remote machine:
+
+- Linux or another Unix with a POSIX `/bin/sh` (Windows machines are not supported), `svn` 1.9 or newer, `mktemp`.
+- Optional: `timeout` (coreutils; stops svn there when it runs too long), `git` (`.gitignore` checks),
+  `inotifywait` (package `inotify-tools`; refresh on file changes). On a very large working copy, raise
+  `fs.inotify.max_user_watches` if needed.
+- The repository login saved there: run `svn update` once on that machine.
+- On this computer: the OpenSSH client (on Windows, the built-in **OpenSSH Client** optional feature).
+
 ## Requirements
 
 - **Orca** 1.4.259 or newer (`engines.orca` in `orca-plugin.json`; developed and tested on Orca 1.4.263).
 - **Subversion** command-line client 1.15.x or compatible (developed and tested on svn 1.15.0).
 - The `svn` command-line client on PATH. With TortoiseSVN, re-run its installer and enable **command line client tools**.
 - A saved login: run `svn update` once in a terminal and let it store your credentials. The plugin always runs `svn --non-interactive` and never asks for or stores passwords.
+- For a working copy on another machine, see [Remote workspaces](#remote-workspaces).
 
 ## Develop
 
