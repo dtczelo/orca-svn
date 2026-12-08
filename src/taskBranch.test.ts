@@ -1,12 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+import { join, posix } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as project from './project'
+import { localHost } from './localHost'
 import { slugify, taskBranchName } from './taskName'
-import { hasSvn } from './testRepo'
+import { hasSvn, layoutRepo } from './testRepo'
 import * as main from './worker'
 
 test('taskBranchName: slugified, typed, validated', () => {
@@ -23,16 +22,23 @@ test('taskBranchName: slugified, typed, validated', () => {
   assert.equal(project.checkBranchName((taskBranchName('feature', '../../etc passwd') as { name: string }).name), 'feature-etc-passwd')
 })
 
-test('checkoutFolder, checkoutCommand, switchBlockers', () => {
+test('checkoutFolder, checkoutCommand, switchBlockers', async () => {
   const taken = new Set([join('/w', 'app-fix-x'), join('/w', 'app-fix-x-2')])
-  assert.equal(project.checkoutFolder(join('/w', 'app'), 'fix-y', (p) => taken.has(p)), join('/w', 'app-fix-y'))
-  assert.equal(project.checkoutFolder(join('/w', 'app'), 'fix-x', (p) => taken.has(p)), join('/w', 'app-fix-x-3'))
+  assert.equal(await project.checkoutFolder(join('/w', 'app'), 'fix-y', (p) => taken.has(p)), join('/w', 'app-fix-y'))
+  assert.equal(await project.checkoutFolder(join('/w', 'app'), 'fix-x', (p) => taken.has(p)), join('/w', 'app-fix-x-3'))
   assert.equal(project.checkoutCommand('file:///r/branches/a/fix-x', '/w/app-fix-x'), 'svn checkout "file:///r/branches/a/fix-x" "/w/app-fix-x"')
   assert.equal(project.checkoutCommand('https://h/r%20x/branches/a/fix-x', 'C:\\w\\app-fix-x'), 'svn checkout "https://h/r%20x/branches/a/fix-x" "C:\\w\\app-fix-x"')
   // Branch names come from the repository: shell syntax in them is percent-encoded, not run.
   assert.equal(project.checkoutCommand('https://h/r/branches/$(id)`id`"x"!\\', '/w/a'), 'svn checkout "https://h/r/branches/%24(id)%60id%60%22x%22%21%5C" "/w/a"')
   // A folder a shell would expand is refused.
   for (const bad of ['/w/$HOME', '/w/a`id`', '/w/a"b', '/w/%PATH%', '/w/a\nb']) assert.throws(() => project.checkoutCommand('file:///r/b', bad), /safely/)
+  // A remote working copy uses its own (posix) path rules.
+  assert.equal(await project.checkoutFolder('/home/u/app/', 'fix-y', () => false, posix), '/home/u/app-fix-y')
+  // The branch name stays one folder-name segment: no separators, no leading dots, no shell syntax.
+  assert.equal(await project.checkoutFolder('/home/u/app', '../../etc/x', () => false, posix), '/home/u/app-etc-x')
+  assert.equal(await project.checkoutFolder('/home/u/app', 'a/b\\c $(id)`x`', () => false, posix), '/home/u/app-a-b-c-id-x')
+  assert.equal(await project.checkoutFolder('/home/u/app', 'fix-été', () => false, posix), '/home/u/app-fix-été')
+  await assert.rejects(project.checkoutFolder('/home/u/app', '../..', () => false, posix), /No usable folder name/)
   assert.deepEqual(
 
     project.switchBlockers([
@@ -62,26 +68,6 @@ test('checkoutCommand: a POSIX shell gets the arguments verbatim and runs nothin
   assert.equal(decodeURIComponent(argv[0]), url)
 })
 
-/** ^<prefix>/trunk/app (+ ^<prefix>/trunk/other) in a throwaway repo, checked out at app's trunk. */
-function layoutRepo(prefix = '') {
-  const base = mkdtempSync(join(tmpdir(), 'orca-svn-task-'))
-  const repo = join(base, 'repo')
-  execFileSync('svnadmin', ['create', repo])
-  const url = pathToFileURL(repo).href
-  const seed = join(base, 'seed')
-  const top = join(seed, ...prefix.split('/').filter(Boolean))
-  mkdirSync(join(top, 'trunk', 'app'), { recursive: true })
-  mkdirSync(join(top, 'trunk', 'other'), { recursive: true })
-  mkdirSync(join(top, 'branches', 'app'), { recursive: true })
-  mkdirSync(join(top, 'tags'))
-  writeFileSync(join(top, 'trunk', 'app', 'a.txt'), 'one\n')
-  writeFileSync(join(top, 'trunk', 'other', 'o.txt'), 'o\n')
-  execFileSync('svn', ['import', '-q', '-m', 'layout', seed, url])
-  const wc = join(base, 'app')
-  execFileSync('svn', ['checkout', '-q', `${url}${prefix}/trunk/app`, wc])
-  return { url, wc, base }
-}
-
 function host(path: string) {
   return mockHost({
     results: {
@@ -109,7 +95,7 @@ test('worker: task branch from trunk, switch blocked by local changes, then swit
   assert.equal(c.name, 'fix-kiosk-printer')
   assert.equal(c.path, '^/branches/app/fix-kiosk-printer')
   assert.equal(c.lane, 'b:fix-kiosk-printer')
-  assert.equal(await project.copySource(main.options.runner, wc, url, '/branches/app/fix-kiosk-printer'), '/trunk/app')
+  assert.equal(await project.copySource(localHost(main.options.runner), wc, url, '/branches/app/fix-kiosk-printer'), '/trunk/app')
   assert.equal(c.checkout.folder, join(base, 'app-fix-kiosk-printer'))
   assert.equal(c.checkout.command, `svn checkout "${url}/branches/app/fix-kiosk-printer" "${join(base, 'app-fix-kiosk-printer')}"`)
   assert.match(c.workspaceNote, /workspace\.create/)
@@ -140,7 +126,7 @@ test('worker: task branch from trunk, switch blocked by local changes, then swit
   // From a branch, the next task branch still comes from trunk.
   const c2 = (await worker.request('svn.taskBranchCreate', { type: 'feature', name: 'dark mode', message: 'Start dark mode' })) as Created
   assert.equal(c2.path, '^/branches/app/feature-dark-mode')
-  assert.equal(await project.copySource(main.options.runner, wc, url, '/branches/app/feature-dark-mode'), '/trunk/app')
+  assert.equal(await project.copySource(localHost(main.options.runner), wc, url, '/branches/app/feature-dark-mode'), '/trunk/app')
   const log = execFileSync('svn', ['log', '-l', '1', `${url}/branches/app/feature-dark-mode`], { encoding: 'utf8' })
   assert.match(log, /Start dark mode/)
 
@@ -157,7 +143,7 @@ test('worker: task branch with a prefix above trunk/branches/tags', { skip: !has
   assert.deepEqual(await worker.request('svn.taskBranchInfo'), { project: 'app', base: '^/systems/core/branches/app', trunk: '^/systems/core/trunk/app' })
   const c = (await worker.request('svn.taskBranchCreate', { type: 'feature', name: 'Reports' })) as Created
   assert.equal(c.path, '^/systems/core/branches/app/feature-reports')
-  assert.equal(await project.copySource(main.options.runner, wc, url, '/systems/core/branches/app/feature-reports'), '/systems/core/trunk/app')
+  assert.equal(await project.copySource(localHost(main.options.runner), wc, url, '/systems/core/branches/app/feature-reports'), '/systems/core/trunk/app')
   const ok = (await worker.request('svn.taskBranchSwitch', { lane: c.lane })) as Switched
   assert.equal(ok.result?.state.info.relativeUrl, '^/systems/core/branches/app/feature-reports')
   await worker.deactivate()

@@ -25,7 +25,20 @@ import {
   Textarea,
   type PanelContext
 } from 'orca'
-import type { ActionResult, BranchTarget, FileStatus, IgnoreTarget, MergeRequest, SvnFile, SvnState, TaskBranchCreated, TaskBranchInfo } from './protocol'
+import type {
+  ActionResult,
+  BranchTarget,
+  FileStatus,
+  HostConfigInfo,
+  HostProbeReport,
+  IgnoreTarget,
+  MergeRequest,
+  SshSettings,
+  SvnFile,
+  SvnState,
+  TaskBranchCreated,
+  TaskBranchInfo
+} from './protocol'
 import { taskBranchName } from './taskName'
 
 const state = atom<SvnState | null>(null)
@@ -72,7 +85,20 @@ const taskCreated = atom<TaskBranchCreated | null>(null)
 /** Versioned local changes that block "Switch here"; null when none were reported. */
 const taskBlockers = atom<SvnFile[] | null>(null)
 /** Set once "New workspace" started the checkout terminal. */
-const taskCheckout = atom<{ folder: string; command: string } | null>(null)
+const taskCheckout = atom<{ folder: string; command: string; ran?: { host: string; revision: number | null } } | null>(null)
+
+/** SSH settings form of a remote workspace (null = closed), its fields, the guess from Orca's own
+ *  SSH setup, the last "Test connection" report and the form's error. */
+const sshInfo = atom<HostConfigInfo | null>(null)
+const sshTarget = atom('')
+const sshPort = atom('')
+const sshSvn = atom('')
+const sshSuggestion = atom<string | null>(null)
+const sshReport = atom<HostProbeReport | null>(null)
+const sshError = atom<string | null>(null)
+
+/** Diff tabs work on this workspace (not yet on remote ones). */
+const canDiff = () => read(state)?.host?.diffs ?? true
 
 /** Case-insensitive substring match on the path; empty query matches everything. */
 export function matches(f: SvnFile, q: string): boolean {
@@ -134,6 +160,10 @@ export function headerTitle(s: SvnState): string | null {
 
 function receive(s: SvnState): void {
   set(state, s)
+  // The SSH form belongs to one workspace; a remote workspace without settings opens it.
+  const form = read(sshInfo)
+  if (form && form.workspace !== s.workspace) closeSsh()
+  if (s.status === 'needs-ssh-config' && !read(sshInfo)) void openSsh()
   // Drop ticks for files that are no longer changed.
   const paths = new Set(s.files.filter(committable).map((f) => f.path))
   const kept = read(checked).filter((p) => paths.has(p))
@@ -329,7 +359,7 @@ function FileRow(props: { file: SvnFile }) {
           </Stack>
         </Box>
         <Box direction="row" shrink={false}>
-          {f.status === 'modified' || f.status === 'added' || f.status === 'conflicted' ? (
+          {canDiff() && (f.status === 'modified' || f.status === 'added' || f.status === 'conflicted') ? (
             <IconButton icon="file-text" label={`Diff ${f.path}`} size="sm" variant="ghost" disabled={disabled} onPress={() => diff(f.path)} />
           ) : null}
           {f.status === 'unversioned' && !f.ignored ? (
@@ -515,7 +545,7 @@ const checkoutTask = () =>
     const c = read(taskCreated)
     if (!c) return
     const r = await plugin.request('svn.taskBranchCheckout', { lane: c.lane })
-    set(taskCheckout, { folder: r.folder, command: r.command })
+    set(taskCheckout, { folder: r.folder, command: r.command, ...(r.ran ? { ran: r.ran } : {}) })
   })
 
 /** "One task, one branch": create feature-/fix- branches from trunk, then switch here or check out beside. */
@@ -549,12 +579,18 @@ function TaskBranch() {
               {b === 'taskSwitch' ? 'Switching…' : 'Switch here'}
             </Button>
             <Button size="sm" variant="outline" icon="open-external" disabled={!!b || !!co} onPress={checkoutTask}>
-              {b === 'taskCheckout' ? 'Starting…' : 'New workspace'}
+              {b === 'taskCheckout' ? (read(state)?.host ? 'Checking out…' : 'Starting…') : 'New workspace'}
             </Button>
           </Grid>
           {errBox}
           {blockers?.length ? <MergeBlockers files={blockers} /> : null}
-          {co ? (
+          {co?.ran ? (
+            <Callout tone="success" title={`Checked out on ${co.ran.host}`}>
+              <Stack gap="xs">
+                <Text size="xs">{`${co.ran.revision != null ? `Revision ${co.ran.revision} is in` : 'Checked out into'} ${co.folder}. Add that folder to Orca as a project on the same host to work on it in its own workspace.`}</Text>
+              </Stack>
+            </Callout>
+          ) : co ? (
             <Callout tone="neutral" title="Checking out in a terminal">
               <Stack gap="xs">
                 <Text size="xs">{created.workspaceNote}</Text>
@@ -725,7 +761,7 @@ function MergeSummary(props: { mr: MergeRequest }) {
               ))}
             </Box>
             <Row>
-              <Button size="sm" variant="ghost" icon="file-text" disabled={!!b} onPress={mergeDiff}>
+              <Button size="sm" variant="ghost" icon="file-text" disabled={!!b || !canDiff()} onPress={mergeDiff}>
                 Open diff
               </Button>
             </Row>
@@ -849,12 +885,192 @@ function CommitBox(props: { files: SvnFile[] }) {
   )
 }
 
+// ---------- SSH settings (remote workspaces) ----------
+const errText = (err: unknown) => (err instanceof Error ? err.message : String(err))
+let sshLoading = false
+/** Opens the SSH settings form of the focused remote workspace. */
+async function openSsh(): Promise<void> {
+  if (sshLoading) return
+  sshLoading = true
+  set(sshError, null)
+  try {
+    const info = await plugin.request('svn.hostConfig.get')
+    set(sshTarget, info.config?.target ?? '')
+    set(sshPort, info.config?.port ? String(info.config.port) : '')
+    set(sshSvn, info.config?.svn ?? '')
+    set(sshReport, null)
+    set(sshSuggestion, null)
+    set(sshInfo, info)
+    if (!info.config) {
+      // Slow (asks the orca CLI): fills the target only if the user has not typed one meanwhile.
+      void plugin
+        .request('svn.hostConfig.suggest')
+        .then(({ suggestion }) => {
+          if (read(sshInfo)?.workspace !== info.workspace) return
+          set(sshSuggestion, suggestion)
+          if (suggestion && !read(sshTarget)) set(sshTarget, suggestion)
+        })
+        .catch(() => undefined)
+    }
+  } catch (err) {
+    set(notice, { tone: 'danger', text: errText(err) })
+  } finally {
+    sshLoading = false
+  }
+}
+function closeSsh(): void {
+  set(sshInfo, null)
+  set(sshReport, null)
+  set(sshError, null)
+  set(sshSuggestion, null)
+}
+/** The form's settings, or why they cannot be used. */
+export function sshSettings(target: string, port: string, svn: string): SshSettings | string {
+  const t = target.trim()
+  if (!t) return 'Enter an SSH target: user@host or a Host from ~/.ssh/config.'
+  const p = port.trim()
+  const n = p ? Number(p) : undefined
+  if (p && !(n !== undefined && Number.isInteger(n) && n > 0 && n < 65536)) return 'The port must be a number from 1 to 65535.'
+  const s = svn.trim()
+  return { target: t, ...(n ? { port: n } : {}), ...(s ? { svn: s } : {}) }
+}
+async function sshStep(label: string, fn: (settings: SshSettings) => Promise<void>): Promise<void> {
+  const settings = sshSettings(read(sshTarget), read(sshPort), read(sshSvn))
+  if (typeof settings === 'string') return set(sshError, settings)
+  set(sshError, null)
+  set(busy, label)
+  try {
+    await fn(settings)
+  } catch (err) {
+    set(sshError, errText(err))
+  } finally {
+    set(busy, null)
+  }
+}
+const testSsh = () =>
+  sshStep('sshTest', async (settings) => {
+    set(sshReport, null)
+    set(sshReport, await plugin.request('svn.hostConfig.test', settings))
+  })
+const saveSsh = () =>
+  sshStep('sshSave', async (settings) => {
+    const s = await plugin.request('svn.hostConfig.set', settings)
+    closeSsh()
+    receive(s)
+  })
+async function forgetSsh(): Promise<void> {
+  set(busy, 'sshClear')
+  try {
+    const s = await plugin.request('svn.hostConfig.clear')
+    closeSsh()
+    receive(s)
+  } catch (err) {
+    set(sshError, errText(err))
+  } finally {
+    set(busy, null)
+  }
+}
+
+function SshSettingsForm(props: { s: SvnState }) {
+  const info = read(sshInfo)
+  if (!info) return <Skeleton label="Loading SSH settings" lines={3} />
+  const b = read(busy)
+  const target = read(sshTarget)
+  const report = read(sshReport)
+  const err = read(sshError)
+  const suggestion = read(sshSuggestion)
+  const first = props.s.status === 'needs-ssh-config'
+  return (
+    <Card title="SSH access" description={`${info.folder} is on another machine: the plugin runs svn there over ssh, with your own SSH keys. No password is stored.`}>
+      <Stack gap="xs">
+        {info.aliases.length ? (
+          <Select
+            label="Host from ~/.ssh/config"
+            value={info.aliases.includes(target) ? target : ''}
+            options={[{ value: '', label: 'Pick a host…' }, ...info.aliases.map((a) => ({ value: a, label: a }))]}
+            disabled={!!b}
+            onChange={(v) => v && set(sshTarget, v)}
+          />
+        ) : null}
+        <Input label="SSH target" placeholder="user@host or a Host from ~/.ssh/config" value={target} disabled={!!b} onChange={(v) => set(sshTarget, v)} onSubmit={() => void testSsh()} />
+        {suggestion ? <Text muted size="xs">{`Orca reaches this workspace through ${suggestion}.`}</Text> : null}
+        <Input label="Port" placeholder="22 or from ~/.ssh/config" value={read(sshPort)} disabled={!!b} onChange={(v) => set(sshPort, v)} />
+        <Input
+          label="Path to the svn program (optional)"
+          placeholder="Empty: svn from PATH, or e.g. /usr/bin/svn"
+          value={read(sshSvn)}
+          disabled={!!b}
+          onChange={(v) => set(sshSvn, v)}
+        />
+        <Text muted size="xs">{`Not the working copy: that is the workspace folder, ${info.folder}.`}</Text>
+        <Row gap="xs" wrap>
+          <Button size="sm" variant="outline" icon="plug" disabled={!!b} onPress={testSsh}>
+            {b === 'sshTest' ? 'Testing…' : 'Test connection'}
+          </Button>
+          <Button size="sm" variant="solid" tone="accent" icon="check" disabled={!!b || !target.trim()} onPress={saveSsh}>
+            {b === 'sshSave' ? 'Saving…' : 'Save'}
+          </Button>
+          {info.config ? (
+            <Button size="sm" variant="ghost" tone="danger" disabled={!!b} onPress={forgetSsh}>
+              Forget
+            </Button>
+          ) : null}
+          {first ? null : (
+            <Button size="sm" variant="ghost" disabled={!!b} onPress={closeSsh}>
+              Cancel
+            </Button>
+          )}
+        </Row>
+        {err ? <Callout tone="danger">{err}</Callout> : null}
+        {report ? (
+          <Callout tone={report.ok ? 'success' : 'warning'} title={report.message}>
+            <Stack gap="none">
+              {report.lines.map((l) => (
+                <Text size="xs">{l}</Text>
+              ))}
+            </Stack>
+          </Callout>
+        ) : null}
+        <Text muted size="xs">
+          {`Authentication uses your SSH keys (ssh-agent or IdentityFile). The first time, run ssh ${target.trim() || '<target>'} once in a terminal to accept the host key. ${info.scope === 'repo' ? 'Saved for this repository of the Orca server.' : 'Saved for this Orca SSH host.'}`}
+        </Text>
+      </Stack>
+    </Card>
+  )
+}
+
+const SSH_ERROR_TITLES: Record<string, string> = {
+  'ssh-auth': 'SSH login refused',
+  'ssh-hostkey': 'Host key not trusted',
+  'ssh-unreachable': 'Cannot reach the remote machine',
+  'ssh-config': 'ssh failed'
+}
+function SshErrorBox(props: { s: SvnState }) {
+  const b = read(busy)
+  return (
+    <Callout tone="danger" title={SSH_ERROR_TITLES[props.s.errorKind ?? ''] ?? 'ssh failed'}>
+      <Stack gap="xs">
+        <Text size="sm">{props.s.error ?? ''}</Text>
+        <Row gap="xs">
+          <Button size="sm" variant="outline" icon="refresh" disabled={!!b} onPress={refresh}>
+            Retry
+          </Button>
+          <Button size="sm" variant="ghost" icon="settings" disabled={!!b} onPress={() => void openSsh()}>
+            SSH settings
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
 function Header(props: { s: SvnState }) {
   const b = read(busy)
   const info = props.s.info
+  const host = props.s.host
   const ok = props.s.status === 'ok'
   const branch = headerTitle(props.s)
-  const tool = (name: string, label: string, icon: 'download' | 'file' | 'refresh', onPress: () => unknown) =>
+  const tool = (name: string, label: string, icon: 'download' | 'file' | 'refresh' | 'settings', onPress: () => unknown) =>
     b === name ? <Spinner label={`${label}…`} labelHidden /> : <IconButton icon={icon} label={label} size="sm" variant="ghost" disabled={!!b} onPress={onPress} />
   const where = info ? [props.s.workspace, info.relativeUrl || info.url].filter(Boolean).join(' · ') : null
   return (
@@ -868,10 +1084,17 @@ function Header(props: { s: SvnState }) {
         </Row>
         <Row gap="none">
           {ok ? tool('update', 'Update', 'download', update) : null}
-          {ok ? tool('log', 'Show log', 'file', log) : null}
+          {ok && (host?.log ?? true) ? tool('log', 'Show log', 'file', log) : null}
+          {host ? tool('sshOpen', 'SSH settings', 'settings', openSsh) : null}
           {tool('refresh', 'Refresh', 'refresh', refresh)}
         </Row>
       </Row>
+      {host ? (
+        <Row gap="xs" align="center">
+          <Badge tone="neutral">{`SSH · ${host.label}`}</Badge>
+          {host.diffs ? null : <Text muted size="xs">diffs not available yet</Text>}
+        </Row>
+      ) : null}
       {where ? (
         <Text muted size="xs" truncate>
           {where}
@@ -991,7 +1214,8 @@ export default function Panel() {
       {noticeBox}
     </Stack>
   )
-  if (s.status === 'remote') return wrap(<EmptyState title="Remote workspace" description="Remote workspaces are not supported yet." />)
+  if (read(sshInfo) || s.status === 'needs-ssh-config') return wrap(<SshSettingsForm s={s} />)
+  if (s.status === 'ssh-error') return wrap(<SshErrorBox s={s} />)
   if (s.status === 'not-wc') return wrap(<EmptyState title="Not an SVN working copy" description="This folder is not an SVN working copy." />)
   if (s.status === 'svn-missing') return wrap(<EmptyState title="svn not found" description={s.error} />)
   if (s.status === 'error') return wrap(<Callout tone="danger">Could not read SVN status: {s.error}</Callout>)

@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, posix } from 'node:path'
 import { assert, test } from 'orca/testing'
 import * as svn from './svn'
+import { svnEnv } from './localHost'
 import { isSvnMeta } from './watch'
 
 const STATUS_XML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -66,15 +67,46 @@ test('refuses paths outside the working copy and unsafe terminal args', () => {
   assert.equal(svn.quoteArg('my file.txt'), '"my file.txt"')
 })
 
+test('remote (posix) paths keep posix rules on any OS', () => {
+  const p = posix
+  assert.equal(svn.resolveInside('/home/u/wc', 'dir/a.txt', p), '/home/u/wc/dir/a.txt')
+  assert.throws(() => svn.resolveInside('/home/u/wc', '../x', p), /outside the working copy/)
+  assert.throws(() => svn.resolveInside('/home/u/wc', '/etc/passwd', p), /outside the working copy/)
+  const xml = `<status><target path="/home/u/wc">
+<entry path="/home/u/wc/a.txt"><wc-status item="modified" props="none"></wc-status></entry>
+<entry path="/home/u/wc/dir/é b.txt"><wc-status item="added" props="none"></wc-status></entry>
+<entry path="/home/u/wc/.orca-svn-diffs/r1.svndiff"><wc-status item="unversioned" props="none"></wc-status></entry>
+</target></status>`
+  assert.deepEqual(svn.parseStatus(xml, '/home/u/wc', p), [
+    { path: 'a.txt', status: 'modified' },
+    { path: 'dir/é b.txt', status: 'added' }
+  ])
+  assert.equal(svn.diffDir('/home/u/wc', '/home/u/wc', p), '/home/u/wc/.svn/orca-diffs')
+  assert.equal(svn.diffDir('/home/u/wc/sub', '/home/u/wc', p), '/home/u/wc/sub/.orca-svn-diffs')
+})
+
 test('svn runs with English messages and keeps the file-name encoding', () => {
-  const env = svn.svnEnv({ PATH: 'x', LANG: 'fr_FR.UTF-8', LC_ALL: 'fr_FR.UTF-8' })
+  const env = svnEnv({ PATH: 'x', LANG: 'fr_FR.UTF-8', LC_ALL: 'fr_FR.UTF-8' })
   assert.equal(env.LC_MESSAGES, 'C')
   assert.equal(env.LC_ALL, undefined)
   assert.equal(env.LC_CTYPE, 'fr_FR.UTF-8')
   assert.equal(env.LANG, 'fr_FR.UTF-8')
   assert.equal(env.PATH, 'x')
-  assert.equal(svn.svnEnv({ LC_ALL: 'de_DE.UTF-8', LC_CTYPE: 'C.UTF-8' }).LC_CTYPE, 'C.UTF-8')
-  assert.equal(svn.svnEnv({}).LC_ALL, undefined)
+  assert.equal(svnEnv({ LC_ALL: 'de_DE.UTF-8', LC_CTYPE: 'C.UTF-8' }).LC_CTYPE, 'C.UTF-8')
+  assert.equal(svnEnv({}).LC_ALL, undefined)
+})
+
+test('runWithText hands svn a temporary file and removes it', async () => {
+  let seen = ''
+  let text = ''
+  const host = svn.localHost(async (args) => {
+    seen = args[args.indexOf('-F') + 1]
+    text = readFileSync(seen, 'utf8')
+    return { stdout: 'Committed revision 3.\n', stderr: '', code: 0 }
+  })
+  assert.equal(await svn.commit(host, '/wc', ['a.txt'], 'Message "quoted"\nwith $HOME and `ticks` ü'), 3)
+  assert.equal(text, 'Message "quoted"\nwith $HOME and `ticks` ü')
+  assert.equal(existsSync(seen), false)
 })
 
 test('watcher ignores .svn metadata', () => {
@@ -85,7 +117,7 @@ test('watcher ignores .svn metadata', () => {
 
 test('every call is non-interactive', async () => {
   const seen: string[][] = []
-  await svn.svn(async (args) => (seen.push(args), { stdout: '', stderr: '', code: 0 }), ['info'], '.')
+  await svn.svn(svn.localHost(async (args) => (seen.push(args), { stdout: '', stderr: '', code: 0 })), ['info'], '.')
   assert.equal(seen[0][0], '--non-interactive')
 })
 
@@ -94,7 +126,7 @@ test('every call is non-interactive', async () => {
 import { hasSvn, tempRepo } from './testRepo'
 
 test('real repo: status, commit, update, conflict, resolve, revert', { skip: !hasSvn() }, async () => {
-  const run = svn.defaultRunner
+  const run = svn.localHost()
   const { wc, other } = tempRepo()
   assert.equal((await svn.info(run, wc)).revision, 1)
 
@@ -146,13 +178,27 @@ test('real repo: .gitignore flags files and blocks adding them, with or without 
     writeFileSync(join(wc, '.gitignore'), '*.env\nvendor/\n')
     writeFileSync(join(wc, 'secret.env'), 'x')
     writeFileSync(join(wc, 'keep.txt'), 'x')
-    const files = await svn.status(svn.defaultRunner, wc)
+    const files = await svn.status(svn.localHost(), wc)
     const flag = (p: string) => files.find((f) => f.path === p)?.ignored ?? false
     assert.equal(flag('keep.txt'), false)
     assert.equal(flag('secret.env'), true)
-    await assert.rejects(svn.add(svn.defaultRunner, wc, ['secret.env']), /ignored by \.gitignore/)
-    await assert.rejects(svn.commit(svn.defaultRunner, wc, ['secret.env'], 'm', ['secret.env']), /ignored by \.gitignore/)
+    await assert.rejects(svn.add(svn.localHost(), wc, ['secret.env']), /ignored by \.gitignore/)
+    await assert.rejects(svn.commit(svn.localHost(), wc, ['secret.env'], 'm', ['secret.env']), /ignored by \.gitignore/)
   }
+})
+
+test('real repo: the working-copy root is never git-ignored (svn:mergeinfo lands there)', { skip: !hasSvn() }, async () => {
+  const { wc } = tempRepo()
+  execFileSync('svn', ['propset', '-q', 'svn:mergeinfo', '/branches/x:2', '.'], { cwd: wc })
+  writeFileSync(join(wc, 'n.txt'), 'x')
+  const asked: string[][] = []
+  // An ignore check that matches everything, like git 2.7 with a blank CRLF line in .gitignore.
+  const files = await svn.status(svn.localHost(), wc, undefined, async (_cwd, paths) => (asked.push([...paths]), new Set(paths)))
+  assert.deepEqual(asked, [['n.txt']])
+  assert.deepEqual(files, [
+    { path: '.', status: 'modified' },
+    { path: 'n.txt', status: 'unversioned', ignored: true }
+  ])
 })
 
 test('hook refusals keep the hook output', () => {
@@ -167,24 +213,23 @@ test('real repo: a French locale still gives English svn output', { skip: !hasSv
   try {
     const { wc } = tempRepo()
     appendFileSync(join(wc, 'a.txt'), 'fr\n')
-    assert.equal(await svn.commit(svn.defaultRunner, wc, ['a.txt'], 'é'), 2)
-    assert.equal((await svn.update(svn.defaultRunner, wc)).revision, 2)
+    assert.equal(await svn.commit(svn.localHost(), wc, ['a.txt'], 'é'), 2)
+    assert.equal((await svn.update(svn.localHost(), wc)).revision, 2)
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]
     else process.env[k] = v
   }
 })
 
-test('real repo: the working-copy root is never git-ignored (svn:mergeinfo lands there)', { skip: !hasSvn() }, async () => {
+test('saveDiff: never writes through a symbolic link (a link committed in the repository)', { skip: !hasSvn() }, async () => {
   const { wc } = tempRepo()
-  execFileSync('svn', ['propset', '-q', 'svn:mergeinfo', '/branches/x:2', '.'], { cwd: wc })
-  writeFileSync(join(wc, 'n.txt'), 'x')
-  const asked: string[][] = []
-  // An ignore check that matches everything, as some git versions do with a blank CRLF .gitignore line.
-  const files = await svn.status(svn.defaultRunner, wc, undefined, async (_cwd, paths) => (asked.push([...paths]), new Set(paths)))
-  assert.deepEqual(asked, [['n.txt']])
-  assert.deepEqual(files, [
-    { path: '.', status: 'modified' },
-    { path: 'n.txt', status: 'unversioned', ignored: true }
-  ])
+  const real = svn.localHost()
+  const linked = (bad: string) => ({ ...real, isLink: async (p: string) => p === bad })
+  const dir = join(wc, '.orca-svn-diffs')
+  const file = join(dir, 'wc-a.svndiff')
+  await assert.rejects(svn.saveDiff(linked(dir), dir, 'wc-a.svndiff', 'x'), /symbolic link/)
+  await assert.rejects(svn.saveDiff(linked(file), dir, 'wc-a.svndiff', 'x'), /symbolic link/)
+  assert.equal(existsSync(file), false)
+  assert.equal(await svn.saveDiff(real, dir, 'wc-a.svndiff', 'x'), file)
+  assert.equal(await real.isLink(file), false)
 })
