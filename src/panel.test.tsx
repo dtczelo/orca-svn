@@ -61,6 +61,44 @@ test('revert needs confirmation; errors are shown', async () => {
   await view.unmount()
 })
 
+test('notices are titled; success clears after a while, errors stay', async () => {
+  const callouts = (t: unknown): { title?: unknown; icon?: unknown }[] => {
+    if (!t || typeof t !== 'object') return []
+    const n = t as { type?: string; props?: { title?: unknown; icon?: unknown }; children?: unknown[] }
+    return [...(n.type === 'Callout' ? [n.props ?? {}] : []), ...(n.children ?? []).flatMap(callouts)]
+  }
+  const saved = panel.noticeTiming.ms
+  panel.noticeTiming.ms = 40
+  let fail = false
+  const host = mockHost({
+    requests: {
+      'svn.state': dirty,
+      'svn.update': () => {
+        if (fail) throw new Error('SVN needs your login.')
+        return { message: 'Updated to revision 6.', state: dirty }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  try {
+    await view.press({ label: 'Update' })
+    assert.ok(view.find({ text: 'Updated to revision 6.' }))
+    assert.ok(callouts(view.tree()).some((c) => c.title === 'Done' && c.icon === 'check'))
+    await new Promise((r) => setTimeout(r, 120))
+    await view.settled()
+    assert.ok(!view.find({ text: 'Updated to revision 6.' }))
+    fail = true
+    await view.press({ label: 'Update' })
+    assert.ok(callouts(view.tree()).some((c) => c.title === 'Failed' && c.icon === 'error'))
+    await new Promise((r) => setTimeout(r, 120))
+    await view.settled()
+    assert.ok(view.find({ text: 'SVN needs your login.' }))
+  } finally {
+    panel.noticeTiming.ms = saved
+    await view.unmount()
+  }
+})
+
 test('add all adds every unversioned file', async () => {
   const adds: unknown[] = []
   const host = mockHost({
