@@ -30,7 +30,28 @@ import { taskBranchName } from './taskName'
 
 const state = atom<SvnState | null>(null)
 const busy = atom<string | null>(null)
-const notice = atom<{ tone: 'success' | 'danger'; text: string } | null>(null)
+type Notice = { tone: 'success' | 'danger' | 'neutral'; text: string; title?: string }
+const notice = atom<Notice | null>(null)
+/** An untitled Callout gets Orca's default heading for its tone ("Tip" with a lightbulb for success),
+ *  so every notice names what happened. */
+const NOTICE_HEAD = {
+  success: { title: 'Done', icon: 'check' },
+  danger: { title: 'Failed', icon: 'error' },
+  neutral: { title: 'Info', icon: 'info' }
+} as const
+/** How long a success or info notice stays; errors stay until the next action. Tests shorten it. */
+export const noticeTiming = { ms: 8000 }
+let noticeTimer: ReturnType<typeof setTimeout> | undefined
+function showNotice(n: Notice | null): void {
+  if (noticeTimer !== undefined) clearTimeout(noticeTimer)
+  noticeTimer = undefined
+  set(notice, n)
+  if (!n || n.tone === 'danger' || typeof setTimeout !== 'function') return
+  noticeTimer = setTimeout(() => {
+    noticeTimer = undefined
+    if (read(notice) === n) set(notice, null)
+  }, noticeTiming.ms)
+}
 /** Paths ticked for commit. */
 const checked = atom<string[]>([])
 const message = atom('commitMessage', '', { persist: 'plugin' })
@@ -156,16 +177,16 @@ async function load(): Promise<void> {
 
 async function run(label: string, fn: () => Promise<ActionResult | void>): Promise<boolean> {
   set(busy, label)
-  set(notice, null)
+  showNotice(null)
   try {
     const r = await fn()
     if (r) {
       receive(r.state)
-      set(notice, { tone: 'success', text: r.message })
+      showNotice({ tone: 'success', text: r.message })
     }
     return true
   } catch (err) {
-    set(notice, { tone: 'danger', text: err instanceof Error ? err.message : String(err) })
+    showNotice({ tone: 'danger', text: err instanceof Error ? err.message : String(err) })
     return false
   } finally {
     set(busy, null)
@@ -198,7 +219,7 @@ async function switchBranch(): Promise<void> {
     set(switchArmed, null)
     const r = await plugin.request('svn.switch', { lane })
     receive(r.state)
-    set(notice, { tone: 'success', text: r.message })
+    showNotice({ tone: 'success', text: r.message })
     set(branches, null)
   } catch (err) {
     fail(err)
@@ -453,7 +474,7 @@ const acceptMerge = () =>
     receive(r.state)
     set(message, r.commitMessage)
     set(checked, r.state.files.filter((f) => committable(f) && f.status !== 'unversioned' && !f.ignored).map((f) => f.path))
-    set(notice, { tone: r.conflicts.length ? 'danger' : 'success', text: r.message })
+    showNotice(r.conflicts.length ? { tone: 'danger', title: 'Merged with conflicts', text: r.message } : { tone: 'success', text: r.message })
     closeMerge()
   })
 
@@ -490,7 +511,7 @@ const createTask = () =>
     const msg = read(taskMessage).trim()
     const r = await plugin.request('svn.taskBranchCreate', { type: read(taskType), name: read(taskName), ...(msg ? { message: msg } : {}) })
     set(taskCreated, r)
-    set(notice, { tone: 'success', text: r.message })
+    showNotice({ tone: 'success', text: r.message })
     // The switcher and the merge request list reload and include the new branch.
     set(branches, null)
     set(mergeTargets, null)
@@ -502,7 +523,7 @@ const switchTask = () =>
     const r = await plugin.request('svn.taskBranchSwitch', { lane: c.lane })
     if (r.result) {
       receive(r.result.state)
-      set(notice, { tone: 'success', text: r.result.message })
+      showNotice({ tone: 'success', text: r.result.message })
       set(branches, null)
       closeTask()
       return
@@ -627,8 +648,8 @@ function commitBlockers(files: SvnFile[]): void {
   const ok = files.filter(committable).map((f) => f.path)
   set(checked, ok)
   const skipped = files.length - ok.length
-  set(notice, {
-    tone: 'success',
+  showNotice({
+    tone: 'neutral',
     text: `Write a message and press Commit below; the blocking list refreshes after.${skipped ? ` Resolve or revert ${skipped} conflicted file${skipped === 1 ? '' : 's'} first.` : ''}`
   })
 }
@@ -981,7 +1002,11 @@ export default function Panel() {
   const s = read(state)
   if (!s) return <LoadingPlaceholder />
   const n = read(notice)
-  const noticeBox = n ? <Callout tone={n.tone}>{n.text}</Callout> : null
+  const noticeBox = n ? (
+    <Callout tone={n.tone} title={n.title ?? NOTICE_HEAD[n.tone].title} icon={NOTICE_HEAD[n.tone].icon}>
+      <Text size="sm">{n.text}</Text>
+    </Callout>
+  ) : null
 
   if (s.status === 'no-workspace') return <EmptyState title="No workspace" description="Focus a workspace to see its SVN status." />
   const wrap = (body: unknown) => (
@@ -994,7 +1019,7 @@ export default function Panel() {
   if (s.status === 'remote') return wrap(<EmptyState title="Remote workspace" description="Remote workspaces are not supported yet." />)
   if (s.status === 'not-wc') return wrap(<EmptyState title="Not an SVN working copy" description="This folder is not an SVN working copy." />)
   if (s.status === 'svn-missing') return wrap(<EmptyState title="svn not found" description={s.error} />)
-  if (s.status === 'error') return wrap(<Callout tone="danger">Could not read SVN status: {s.error}</Callout>)
+  if (s.status === 'error') return wrap(<Callout tone="danger" title="Could not read SVN status" icon="error"><Text size="sm">{s.error ?? ''}</Text></Callout>)
 
   const q = read(query)
   const shown = s.files.filter((f) => matches(f, q))
@@ -1034,6 +1059,7 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('svn.changed', (payload) => receive(payload)))
   ctx.subscriptions.push(plugin.on('svn.commitProgress', (p) => { if (read(busy) === 'commit' && p.waiting) set(commitWait, { text: p.text }) }))
   ctx.subscriptions.push(plugin.on('svn.showTaskBranch', () => void (read(taskInfo) ? undefined : openTask())))
-  ctx.subscriptions.push(plugin.on('svn.showCommit', () => set(notice, { tone: 'success', text: 'Write a message, tick files, then press Commit.' })))
+  ctx.subscriptions.push(plugin.on('svn.showCommit', () => showNotice({ tone: 'neutral', text: 'Write a message, tick files, then press Commit.' })))
+  ctx.subscriptions.push({ dispose: () => void (noticeTimer !== undefined && clearTimeout(noticeTimer)) })
   void load()
 }
