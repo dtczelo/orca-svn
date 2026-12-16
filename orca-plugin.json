@@ -66,7 +66,8 @@
       { "id": "svn.refresh", "title": "SVN: Refresh", "when": "workspace" },
       { "id": "svn.log", "title": "SVN: Show log", "when": "workspace" }
     ],
-    "events": [{ "on": "workspace.changed" }]
+    "events": [{ "on": "workspace.changed" }],
+    "hooks": [{ "event": "editor.save.before", "onError": "pass" }]
   },
   "capabilities": [
     { "kind": "storage:own" },

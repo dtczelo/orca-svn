@@ -1,7 +1,8 @@
 // Watches a folder recursively and calls onChange once per burst of file events, ignoring .svn/.
 import { watch, type FSWatcher } from 'node:fs'
+import type { FolderWatch } from './host'
 
-export type FolderWatch = { path: string; close(): void }
+export type { FolderWatch }
 
 /** True for events inside the working copy's own metadata folder. */
 export function isSvnMeta(file: string | null | undefined): boolean {
